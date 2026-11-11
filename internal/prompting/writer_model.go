@@ -108,22 +108,43 @@ func (o *Ollama) resolveLocked(models []installedModel) bool {
 	return true
 }
 
-// findInstalled matches a model name against the installed ones. A
-// name without a tag means its ":latest", the way the daemon reads it.
+// findInstalled matches a model name against the installed ones, the
+// way the daemon reads a name: without regard to case, with the
+// default registry and namespace optional ("registry.ollama.ai/library/
+// qwen3:8b" is "qwen3:8b"), and a name without a tag meaning its
+// ":latest". The installed model's own name is returned.
 func findInstalled(models []installedModel, want string) (string, bool) {
+	key := modelKey(want)
+	if key == "" {
+		return "", false
+	}
 	for _, m := range models {
 		if m.Name == want {
 			return m.Name, true
 		}
 	}
-	if !strings.Contains(want, ":") {
-		for _, m := range models {
-			if m.Name == want+":latest" {
-				return m.Name, true
-			}
+	for _, m := range models {
+		if modelKey(m.Name) == key {
+			return m.Name, true
 		}
 	}
 	return "", false
+}
+
+// modelKey is the form of a model name two spellings of the same model
+// share: lowercased, the default registry and namespace dropped, and
+// the default tag added.
+func modelKey(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	n = strings.TrimPrefix(n, "registry.ollama.ai/")
+	n = strings.TrimPrefix(n, "library/")
+	if n == "" {
+		return ""
+	}
+	if !strings.Contains(n[strings.LastIndex(n, "/")+1:], ":") {
+		n += ":latest"
+	}
+	return n
 }
 
 // nonChatMarkers mark installed models that cannot write a song: text
@@ -202,8 +223,10 @@ func writerTier(name string) int {
 // writerSizeCap bounds the on-disk size of a model the radio picks
 // for itself from outside the ranked list: a larger model rarely fits
 // on a graphics card shared with the music engine, and on the
-// processor it takes minutes per song.
-const writerSizeCap = 8 << 30
+// processor it takes minutes per song. It is 8 GB the way "ollama
+// list" counts (thousands, not 1024s), so a model listed there as
+// 8.4 GB is over it.
+const writerSizeCap = 8_000_000_000
 
 // chooseWriterModel picks the writer from the installed models, the
 // same way every time and never by when a model was installed: chat

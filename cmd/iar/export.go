@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -72,7 +73,7 @@ started (or reused) as needed.`,
 				return err
 			}
 
-			bld := a.buildBuilder(ctx, noLLM)
+			bld := a.exportBuilder(ctx, noLLM, os.Stdout)
 			r := &export.Renderer{
 				Builder:          bld,
 				TrackSeconds:     a.cfg.TrackSeconds,
@@ -140,6 +141,17 @@ started (or reused) as needed.`,
 	fl.BoolVar(&noLLM, "no-llm", false, "disable Ollama-assisted prompt rewriting")
 	fl.BoolVarP(&verbose, "verbose", "v", false, "mirror logs to stderr")
 	return cmd
+}
+
+// exportBuilder is the export's prompt builder. What the lyric writer
+// needs the listener to know - its model missing, or writing English
+// for a song in another language - is printed to out among the
+// export's progress lines; nothing else would show it, the log being
+// a file.
+func (a *app) exportBuilder(ctx context.Context, noLLM bool, out io.Writer) *prompting.Builder {
+	b := a.buildBuilder(ctx, noLLM)
+	b.SetNotify(func(text string) { fmt.Fprintln(out, text) })
+	return b
 }
 
 // pinLanguage sets the session's sung language from a --language

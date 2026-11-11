@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -80,6 +81,10 @@ func TestWriterModelRanking(t *testing.T) {
 			[]installedModel{{Name: "huge:70b", Size: 40 << 30}, {Name: "small:3b", Size: 2 << 30}}, "small:3b"},
 		{"only too-large models: the smallest of them",
 			[]installedModel{{Name: "huge:70b", Size: 40 << 30}, {Name: "big:32b", Size: 19 << 30}}, "big:32b"},
+		{"8 GB as \"ollama list\" counts it: a model listed at 8.4 GB is over",
+			[]installedModel{{Name: "big:12b", Size: 8_400_000_000}, {Name: "mid:8b", Size: 5_000_000_000}}, "mid:8b"},
+		{"a model listed at 7.9 GB is under it, and the largest",
+			[]installedModel{{Name: "big:12b", Size: 7_900_000_000}, {Name: "mid:8b", Size: 5_000_000_000}}, "big:12b"},
 		{"equal sizes fall to the name",
 			[]installedModel{{Name: "zeta:7b", Size: 4 << 30}, {Name: "alpha:7b", Size: 4 << 30}}, "alpha:7b"},
 		{"Qwen3 relatives are not Qwen3",
@@ -208,6 +213,30 @@ func TestWriterModelPrecedence(t *testing.T) {
 		c := resolved(t, all, "custom-qwen3-4b-instruct", nil)
 		if c.Model != "custom-qwen3-4b-instruct:latest" || c.Source != ModelConfigured {
 			t.Fatalf("choice = %+v", c)
+		}
+	})
+
+	t.Run("a configured name spelled another way is the same model", func(t *testing.T) {
+		for _, name := range []string{
+			"registry.ollama.ai/library/qwen3:8b", "library/qwen3:8b", "Qwen3:8B", "REGISTRY.OLLAMA.AI/library/Qwen3:8b",
+		} {
+			c := resolved(t, all, name, nil)
+			if c.Model != "qwen3:8b" || c.Source != ModelConfigured || c.Missing != "" {
+				t.Errorf("%q: choice = %+v", name, c)
+			}
+		}
+		if c := resolved(t, all, "Custom-Qwen3-4B-Instruct", nil); c.Model != "custom-qwen3-4b-instruct:latest" || c.Missing != "" {
+			t.Fatalf("an untagged mixed-case name: choice = %+v", c)
+		}
+		if c := resolved(t, all, "qwen3:8b-instruct", nil); c.Missing != "qwen3:8b-instruct" {
+			t.Fatalf("a different tag matched: choice = %+v", c)
+		}
+	})
+
+	t.Run("a remembered name spelled another way is the same model", func(t *testing.T) {
+		mem := &fakeMemory{model: "library/Qwen3:8B"}
+		if c := resolved(t, all, "", mem); c.Model != "qwen3:8b" || c.Source != ModelRemembered || mem.writes != 0 {
+			t.Fatalf("choice = %+v, memory %+v", c, mem)
 		}
 	})
 
@@ -387,5 +416,114 @@ func TestReplacedWriterModelIsLogged(t *testing.T) {
 	defer mu.Unlock()
 	if len(notes) != 1 || !strings.Contains(notes[0], "deleted:4b") {
 		t.Fatalf("terminal notices = %q", notes)
+	}
+}
+
+// The read-only memory iar doctor checks with reads a remembered model
+// but never stores one: a check that stored its choice would pin
+// whatever happened to be installed when it ran.
+func TestReadOnlyMemoryNeverStores(t *testing.T) {
+	all := installedSet()
+	mem := &fakeMemory{}
+	if c := resolved(t, all, "", ReadOnlyMemory(mem)); c.Model != "qwen3:4b-instruct" || c.Source != ModelChosen {
+		t.Fatalf("choice = %+v", c)
+	}
+	if mem.writes != 0 || mem.model != "" {
+		t.Fatalf("a fresh choice was stored: %+v", mem)
+	}
+	mem = &fakeMemory{model: "deleted:4b"}
+	if c := resolved(t, all, "", ReadOnlyMemory(mem)); c.Missing != "deleted:4b" || c.MissingSource != ModelRemembered {
+		t.Fatalf("choice = %+v", c)
+	}
+	if mem.writes != 0 || mem.model != "deleted:4b" {
+		t.Fatalf("a missing remembered model was replaced: %+v", mem)
+	}
+	mem = &fakeMemory{model: "qwen3:8b"}
+	if c := resolved(t, all, "", ReadOnlyMemory(mem)); c.Model != "qwen3:8b" || c.Source != ModelRemembered {
+		t.Fatalf("the remembered model was not read: %+v", c)
+	}
+}
+
+// A probe that has to be tried again - the model answered slowly the
+// first time - reports a missing model once, not once a try.
+func TestModelChoiceIsReportedOnce(t *testing.T) {
+	var chats atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"models": installedSet()})
+	})
+	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
+		if chats.Add(1) == 1 {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{"content": "OK"}})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	var logs logSink
+	b := NewBuilder(NewOllama(srv.URL, "gone:7b", 0), sinkLogger(&logs))
+	var notes []string
+	b.SetNotify(func(s string) { notes = append(notes, s) })
+	if b.probeOnce(context.Background()) {
+		t.Fatal("the first probe should have failed")
+	}
+	if !b.probeOnce(context.Background()) {
+		t.Fatal("the second probe should have answered")
+	}
+	if m := logs.events("writer_model_missing"); len(m) != 1 {
+		t.Fatalf("writer_model_missing logged %d times, want once", len(m))
+	}
+	if len(notes) != 1 {
+		t.Fatalf("terminal notices = %q, want one", notes)
+	}
+}
+
+// eventHook is a log handler that calls at for every record before
+// writing it.
+type eventHook struct {
+	slog.Handler
+	at func(event string)
+}
+
+func (h eventHook) Handle(ctx context.Context, r slog.Record) error {
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "event" {
+			h.at(a.Value.String())
+		}
+		return true
+	})
+	return h.Handler.Handle(ctx, r)
+}
+
+func (h eventHook) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return eventHook{h.Handler.WithAttrs(attrs), h.at}
+}
+
+func (h eventHook) WithGroup(name string) slog.Handler {
+	return eventHook{h.Handler.WithGroup(name), h.at}
+}
+
+// The ollama_usable line is in the log before anyone can see the
+// helper usable: whoever waits for the helper finds the line written.
+func TestOllamaUsableIsLoggedFirst(t *testing.T) {
+	var logs logSink
+	var b *Builder
+	var usableAtLog []bool
+	log := slog.New(eventHook{slog.NewJSONHandler(&logs, nil), func(event string) {
+		if event == "ollama_usable" {
+			usableAtLog = append(usableAtLog, b.helperUsable())
+		}
+	}})
+	b = NewBuilder(NewOllama(tagsServer(t, installedSet()).URL, "", 0), log)
+	if !b.probeOnce(context.Background()) {
+		t.Fatal("the probe failed")
+	}
+	if len(usableAtLog) != 1 || usableAtLog[0] {
+		t.Fatalf("usable when ollama_usable was logged: %v (want one record, logged before)", usableAtLog)
+	}
+	if !b.helperUsable() {
+		t.Fatal("the helper is not usable after the probe")
 	}
 }

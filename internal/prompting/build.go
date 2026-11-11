@@ -222,12 +222,14 @@ func (b *Builder) probeOnce(ctx context.Context) bool {
 			"event", "ollama_unusable", "error", err.Error(), "waited_seconds", time.Since(start).Seconds())
 		return false
 	}
-	b.mu.Lock()
-	b.usable = true
-	b.mu.Unlock()
+	// Said before it is so: whoever sees the helper usable finds the
+	// line already in the log.
 	b.log.Info("helper model usable", "event", "ollama_usable",
 		"model", b.ollama.Model(), "source", b.ollama.Choice().Source,
 		"roundtrip_seconds", time.Since(start).Seconds())
+	b.mu.Lock()
+	b.usable = true
+	b.mu.Unlock()
 	return true
 }
 

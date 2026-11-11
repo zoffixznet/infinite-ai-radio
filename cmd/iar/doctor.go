@@ -200,11 +200,24 @@ func runDoctor() error {
 		check("email", true, "not configured (optional); invite links are shared by hand")
 	}
 
-	// Ollama. The check reads which model the radio remembered but never
-	// stores a choice of its own: that is the radio's to make.
-	oll := prompting.NewOllama(a.cfg.Ollama.URL, a.cfg.Ollama.Model, a.cfg.Ollama.GPULayers)
-	oll.SetModelMemory(prompting.ReadOnlyMemory(a.stateD))
+	checkOllama(ctx, a.cfg.Ollama, a.stateD, check)
+
+	if !installed {
+		fmt.Println("\nnext step: run 'iar setup' (or 'make setup') to install the music engine")
+	}
+	return nil
+}
+
+// checkOllama reports the Ollama daemon and the lyric writer's model.
+// It reads which model the radio remembered in mem but never stores a
+// choice of its own: that is the radio's to make, on its own start -
+// a check that stored one would pin whatever happens to be installed
+// at the moment it runs.
+func checkOllama(ctx context.Context, cfg config.Ollama, mem prompting.ModelMemory, check func(name string, ok bool, detail string)) {
+	oll := prompting.NewOllama(cfg.URL, cfg.Model, cfg.GPULayers)
+	oll.SetModelMemory(prompting.ReadOnlyMemory(mem))
 	octx, ocancel := context.WithTimeout(ctx, 2*time.Second)
+	defer ocancel()
 	switch {
 	case oll.Available(octx):
 		c := oll.Choice()
@@ -215,12 +228,6 @@ func runDoctor() error {
 	default:
 		check("ollama", true, "not reachable (optional; deterministic prompt merging is used)")
 	}
-	ocancel()
-
-	if !installed {
-		fmt.Println("\nnext step: run 'iar setup' (or 'make setup') to install the music engine")
-	}
-	return nil
 }
 
 // writerModelDetail says which model writes the lyrics and why, and

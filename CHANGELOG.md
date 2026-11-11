@@ -17,16 +17,22 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   safety, code, vision and speech models never), and keeps that model
   in `state/writer-model`. A model named in `ollama.model`, or kept
   from before, that is no longer installed is reported on the
-  terminal, by `iar doctor` and in the log (`writer_model_missing`)
-  instead of being swapped in silence. `iar doctor` and the log's
-  `ollama_usable` line say which model writes and where it came from.
+  terminal (by `iar export` too), by `iar doctor` and in the log
+  (`writer_model_missing`) instead of being swapped in silence; a name
+  in `ollama.model` is matched the way Ollama reads it, in any case
+  and with or without `registry.ollama.ai/library/`. `iar doctor` and
+  the log's `ollama_usable` line say which model writes and where it
+  came from.
 - Songs asked for in a language other than English are no longer sung
   in English. A lyric sheet that comes back in English is asked for
   again, at most twice, more strictly each time, and one still in
   English is dropped (logged as `lyrics_wrong_language`); its song
   gets another sheet, or its words from the music engine in the right
   language. If the writer keeps answering in English it rests for a
-  few minutes and the terminal says so.
+  few minutes and the terminal says so. Lyrics in a language whose own
+  words look like English ones - Afrikaans, Irish, Maori, Hawaiian,
+  Finnish and others - are not mistaken for English, and neither is a
+  song whose chorus has an English line or two in it.
 - A song in a language other than English no longer gets an English
   name. An English name is asked for again once, and if it is still
   English the song is named after its own first line.

@@ -1093,16 +1093,19 @@ sizes.
   from the installed models on its first start and keep it: it
   prefers `qwen3:4b-instruct`, then another Qwen3 4B or 8B instruct
   model, then any Qwen3 4B or 8B, and otherwise the largest chat
-  model up to 8 GB; embedding, safety, code, vision and speech models
-  are never chosen. The choice is kept in `state/writer-model` in the
-  data directory, so a model installed later for something else never
-  becomes the writer. `iar doctor` shows the model in use and where it
-  came from. To change it, set a name here, or delete that file to let
-  the radio choose again. A model named here or kept from before that
-  is no longer installed is reported on the terminal, by `iar doctor`
-  and in the log (event `writer_model_missing`), and songs are written
-  with a fresh choice meanwhile; a kept one is replaced by it, a name
-  set here is left as it is.
+  model up to 8 GB as `ollama list` shows sizes (if every one is
+  larger, the smallest of them); embedding, safety, code, vision and
+  speech models are never chosen. The choice is kept in
+  `state/writer-model` in the data directory, so a model installed
+  later for something else never becomes the writer. `iar doctor`
+  shows the model in use and where it came from. To change it, set a
+  name here (case, and a leading `registry.ollama.ai/library/`, do not
+  matter), or delete that file to let the radio choose again. A model named here or kept from before
+  that is no longer installed is reported on the terminal (by
+  `iar export` too), by `iar doctor` and in the log (event
+  `writer_model_missing`), and songs are written with a fresh choice
+  meanwhile; a kept one is replaced by it, a name set here is left as
+  it is.
 - `gpu_layers`: how much of the helper model may go onto the graphics
   card. The default 0 follows the music engine: while a generation
   cycle holds the card the helper stays entirely on the CPU - a helper
@@ -1239,8 +1242,16 @@ log, which has the full story including the engine's own output.
   comes back in English is asked for again, at most twice, with the
   language spelled out; one still in English is never sung - the song
   gets another sheet, or the music engine writes its words in that
-  language itself. A song's name gets the same check, and an English
-  one is replaced by a name from the song's own first line. The log
+  language itself. A sheet is judged by its English function words
+  ("the", "and", "you", ...), each distinct line counted once, so a
+  chorus with an English line or two is no mark against it however
+  often it comes round; a language's own words that happen to spell
+  one of them ("no" in Spanish, "on" in Finnish) never count, and a
+  language the radio keeps no such list for - Afrikaans, Irish or
+  Turkish, for example - is judged only by English words no other
+  language uses. A song's name gets the same check, and an
+  English one is replaced by a name from the song's own first line.
+  The log
   records each dropped sheet with the language and the model (event
   `lyrics_wrong_language`, with one `lyrics_wrong_language_batch`
   line per batch). Many of them point at the model: `iar doctor`
