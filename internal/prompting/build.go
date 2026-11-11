@@ -490,7 +490,29 @@ func (b *Builder) captionSong(ctx context.Context, style, lyrics string) string 
 // the helper has the whole graphics card: each sheet is written there
 // in seconds, and its song is named in the same breath. Languages are
 // drawn per sheet exactly as they would be at consumption time.
+//
+// A sheet dropped for coming back in English is asked for again, until
+// roundGivesUpAfter are dropped in a row. This is for a caller with no
+// later round on the card - an export stocks its songs once, before
+// its engine starts - where a sheet not written now is written on the
+// processor beside the engine, or not at all. The radio's own rounds
+// use StockLyricsRound.
 func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int, stop func(wrote int) bool) int {
+	return b.stockLyrics(ctx, s, want, stop, false)
+}
+
+// StockLyricsRound is StockLyrics for the radio's wordsmith round: each
+// sheet the shelf is missing is asked for once, a sheet that comes back
+// in English is dropped and the round moves on to the next, and the
+// round gives up after roundGivesUpAfter drops with nothing written.
+// The radio's next round asks again, after the wait that follows a
+// round in which every sheet was dropped.
+func (b *Builder) StockLyricsRound(ctx context.Context, s *session.Session, want int, stop func(wrote int) bool) int {
+	return b.stockLyrics(ctx, s, want, stop, true)
+}
+
+// stockLyrics is StockLyrics, or with askOnce StockLyricsRound.
+func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int, stop func(wrote int) bool, askOnce bool) int {
 	if s == nil || !s.Vocal || !b.helperUsable() {
 		return 0
 	}
@@ -513,14 +535,16 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 	b.mu.Unlock()
 	langs := languagesKey(s, r)
 	wrote := 0
-	// The round asks for each sheet it is missing once. A sheet that
-	// comes back in English is dropped and the round moves on to the
-	// next; it is not asked for again until the next round.
+	// A wordsmith round (askOnce) asks for each sheet it is missing
+	// once. A sheet that comes back in English is dropped and the round
+	// moves on to the next; it is not asked for again until the next
+	// round.
 	need, asked := want-len(kept), 0
 	// Sheets dropped for coming back in English are counted for the
-	// round and reported once at its end, however many there were.
+	// round and reported once at its end, however many there were;
+	// inARow is the drops since the last sheet written.
 	dropped := map[string]int{}
-	drops := 0
+	drops, inARow := 0, 0
 	defer func() { b.reportDrops(dropped, wrote) }()
 	for ctx.Err() == nil && b.helperUsable() && (stop == nil || !stop(wrote)) {
 		lang := b.chooseLanguage(s, r)
@@ -532,7 +556,13 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 		if have >= want {
 			break
 		}
-		if asked >= need || (wrote == 0 && drops >= roundGivesUpAfter) {
+		var over bool
+		if askOnce {
+			over = asked >= need || (wrote == 0 && drops >= roundGivesUpAfter)
+		} else {
+			over = inARow >= roundGivesUpAfter
+		}
+		if over {
 			if wrote == 0 && drops > 0 {
 				// Every sheet the round asked for came back in English:
 				// the writer is asked again only after a wait.
@@ -566,6 +596,7 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 			// its language. The round goes on to the next one.
 			dropped[req.WriteIn()]++
 			drops++
+			inARow++
 			b.noteWrongLanguage(langs)
 			continue
 		}
@@ -583,6 +614,7 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 		}
 		b.noteSuccess()
 		b.noteAccepted(langs, checksLanguage(req))
+		inARow = 0
 		st := StockedLyrics{Lang: lang, Text: out}
 		// The model is warm from the lyric write: describe the song and
 		// name it in the same breath, both before the sheet counts as
@@ -943,8 +975,9 @@ const maxLanguageRetries = 2
 
 // roundGivesUpAfter is how many sheets a wordsmith round drops for
 // coming back in English, before writing a single one, until it stops
-// asking. A model that cannot write the language would otherwise spend
-// a deep batch's whole round failing at it, three calls a song.
+// asking - and how many in a row StockLyrics drops, written ones or
+// not. A model that cannot write the language would otherwise spend a
+// deep batch's whole round failing at it, three calls a song.
 const roundGivesUpAfter = 3
 
 // After a round in which every sheet asked for came back in English,

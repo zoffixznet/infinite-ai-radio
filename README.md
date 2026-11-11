@@ -1259,14 +1259,17 @@ log, which has the full story including the engine's own output.
   When the writer keeps answering in English, the songs wait for it:
   past the first song after a change, no song is made from words the
   music engine invents. The header shows a red
-  `[wrong language: 5 dropped]` flag, and `status` prints the same,
-  counting the sheets dropped since the last one that came back in the
-  song's language; it clears when one does, or when the session's
-  languages change. After a round of writing in which every sheet came
-  back in English, the writer is left alone for a minute before it is
-  asked again, then two, four, eight, and at most 15 minutes; the
-  first sheet in the song's language ends the pause. A steer, a switch
-  of language and an export never wait for it. The log records each
+  `[wrong language: 5 dropped]` flag (`[wrong language: 5]` on a
+  terminal too narrow for the whole line), and `status` prints the
+  same, counting the sheets dropped since the last one that came back
+  in the song's language; it clears when one does, or when the
+  session's languages change. After a round of writing in which every
+  sheet came back in English, the writer is left alone for a minute
+  before it is asked again, then two, four, eight, and at most 15
+  minutes; the first sheet in the song's language ends the pause, and
+  so does a switch of language. A steer, a switch of language and an
+  export are never held up by it: the writer is asked for the first
+  song after a steer or a switch straight away. The log records each
   dropped sheet with the language, the model and what the identifier
   made of it (event `lyrics_wrong_language`), one
   `lyrics_wrong_language_batch` line per round, and a

@@ -293,6 +293,15 @@ func wrongLanguageFlag(st player.Status) string {
 	return fmt.Sprintf("[wrong language: %d dropped]", st.WrongLanguageDrops)
 }
 
+// shortWrongLanguageFlag is wrongLanguageFlag for a header that would
+// not fit the terminal with it whole.
+func shortWrongLanguageFlag(st player.Status) string {
+	if st.WrongLanguageDrops <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("[wrong language: %d]", st.WrongLanguageDrops)
+}
+
 // statusText renders a multi-line status snapshot.
 func statusText(st player.Status) string {
 	var b strings.Builder

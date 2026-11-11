@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -83,9 +84,10 @@ func TestChromeAlwaysDrawsTheGenerationRow(t *testing.T) {
 // csiRe matches a terminal colour sequence.
 var csiRe = regexp.MustCompile("\x1b\\[[0-9;]*m")
 
-// headerLine renders the chrome's top line, and that line as plain text.
-func headerLine(st player.Status) (styled, plain string) {
-	m := tuiModel{status: st, styles: newStyles(), width: 78}
+// headerLine renders the chrome's top line on a terminal width columns
+// wide, and that line as plain text.
+func headerLine(st player.Status, width int) (styled, plain string) {
+	m := tuiModel{status: st, styles: newStyles(), width: width}
 	styled, _, _ = strings.Cut(m.renderChrome(), "\n")
 	return styled, csiRe.ReplaceAllString(styled, "")
 }
@@ -96,7 +98,7 @@ func headerLine(st player.Status) (styled, plain string) {
 // mentions it.
 func TestHeaderFlagsSheetsDroppedForTheWrongLanguage(t *testing.T) {
 	base := player.Status{State: "playing", Volume: 80}
-	if _, plain := headerLine(base); plain != "Infinite AI Radio  PLAYING   vol 80%   underruns 0" {
+	if _, plain := headerLine(base, 78); plain != "Infinite AI Radio  PLAYING   vol 80%   underruns 0" {
 		t.Errorf("header without drops = %q", plain)
 	}
 	if got := statusText(base); strings.Contains(got, "wrong language") || !strings.HasPrefix(got, "state:    playing\n") {
@@ -105,9 +107,8 @@ func TestHeaderFlagsSheetsDroppedForTheWrongLanguage(t *testing.T) {
 
 	dropped := base
 	dropped.WrongLanguageDrops = 5
-	dropped.Paused = true
-	styled, plain := headerLine(dropped)
-	if want := "Infinite AI Radio  PLAYING  [paused]  [wrong language: 5 dropped]   vol 80%   underruns 0"; plain != want {
+	styled, plain := headerLine(dropped, 80)
+	if want := "Infinite AI Radio  PLAYING  [wrong language: 5 dropped]   vol 80%   underruns 0"; plain != want {
 		t.Errorf("header with drops = %q, want %q", plain, want)
 	}
 	if flag := newStyles().warn.Render("[wrong language: 5 dropped]"); !strings.Contains(styled, flag) {
@@ -115,5 +116,64 @@ func TestHeaderFlagsSheetsDroppedForTheWrongLanguage(t *testing.T) {
 	}
 	if got := statusText(dropped); !strings.HasPrefix(got, "state:    playing  [wrong language: 5 dropped]\n") {
 		t.Errorf("status with drops:\n%s", got)
+	}
+
+	// Paused, on a terminal with room to spare, the header has it all.
+	paused := dropped
+	paused.State, paused.Paused = "paused", true
+	if _, plain := headerLine(paused, 120); plain != "Infinite AI Radio  PAUSED  [paused]  [wrong language: 5 dropped]   vol 80%   underruns 0" {
+		t.Errorf("paused header on a wide terminal = %q", plain)
+	}
+	// On 80 columns the whole of it would not fit: the flag that repeats
+	// the badge goes, and the count stays, shorter.
+	styled, plain = headerLine(paused, 80)
+	if want := "Infinite AI Radio  PAUSED  [wrong language: 5]   vol 80%   underruns 0"; plain != want {
+		t.Errorf("paused header on 80 columns = %q, want %q", plain, want)
+	}
+	if flag := newStyles().warn.Render("[wrong language: 5]"); !strings.Contains(styled, flag) {
+		t.Errorf("the short flag is not drawn like the header's other flags: %q", styled)
+	}
+}
+
+// The renderer cuts a line off at the terminal's edge, so the header
+// never runs past it - and on an ordinary 80-column terminal the
+// volume and the underruns, at the end of the line, are still there to
+// read whatever the flags in front of them.
+func TestHeaderFitsTheTerminal(t *testing.T) {
+	type flags struct {
+		state           string
+		paused, stopped bool
+	}
+	for _, width := range []int{80, 78, 60, 40} {
+		for _, f := range []flags{
+			{"playing", false, false}, {"starting", false, false}, {"preparing", false, false},
+			{"paused", true, false}, {"stopped", false, true}, {"stopped", true, true},
+			{"waiting for engine", false, false},
+		} {
+			for _, drops := range []int{0, 5, 12, 999} {
+				for _, underruns := range []int64{0, 3, 999} {
+					st := player.Status{
+						State: f.state, Paused: f.paused, Stopped: f.stopped,
+						WrongLanguageDrops: drops, Volume: 100, Underruns: underruns,
+					}
+					styled, plain := headerLine(st, width)
+					if n := lipgloss.Width(styled); n > width {
+						t.Errorf("%d columns on a %d-column terminal: %q", n, width, plain)
+					}
+					// Everything a running radio can show at once fits
+					// 80 columns whole: one flag beside the badge, the
+					// wrong-language count, the volume and the underruns.
+					if width < 80 || f.stopped && f.paused || f.state == "waiting for engine" {
+						continue
+					}
+					if !strings.HasSuffix(plain, fmt.Sprintf("   vol 100%%   underruns %d", underruns)) {
+						t.Errorf("the end of the header was cut: %q", plain)
+					}
+					if drops > 0 && !strings.Contains(plain, fmt.Sprintf("[wrong language: %d", drops)) {
+						t.Errorf("the drops are missing: %q", plain)
+					}
+				}
+			}
+		}
 	}
 }

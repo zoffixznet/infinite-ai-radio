@@ -482,6 +482,15 @@ func (o *Orchestrator) cycleLoop(ctx context.Context) {
 func (o *Orchestrator) runCycle(ctx context.Context, failures, oomStreak *int) {
 	pe := o.phasedEng()
 	o.wordsmithPhase(ctx)
+	if o.steeredWhileDown() {
+		// A steer landed while the writer had the card or was waiting
+		// for its turn on it. The engine is still down: the loop syncs
+		// to the new context, whose own round asks the writer for its
+		// opener's words before the engine wakes. Going on from here
+		// would wake the engine at once and plan that opener from words
+		// it invents, without the writer ever being asked.
+		return
+	}
 	if o.waitingOnTheWriter() {
 		// The engine stays down; the next cycle starts with the
 		// writer's wait, and the round after it.
@@ -901,7 +910,10 @@ func (o *Orchestrator) wordsmithPhase(ctx context.Context) {
 		return
 	}
 	epoch, sess := o.snapshotSession()
-	if sess == nil {
+	if sess == nil || o.steeredWhileDown() {
+		// A steer the cycle loop has not synced to yet: its ladder
+		// still stands at the old context's rung. The loop syncs first
+		// and comes back for the new context's round.
 		return
 	}
 	// An instrumental session comes through here too. It has no words
@@ -968,7 +980,7 @@ func (o *Orchestrator) wordsmithPhase(ctx context.Context) {
 	if !opener && !o.awaitWriter(phaseCtx, sess, stop) {
 		return
 	}
-	if wrote := o.builder.StockLyrics(phaseCtx, sess, want, stop); wrote > 0 {
+	if wrote := o.builder.StockLyricsRound(phaseCtx, sess, want, stop); wrote > 0 {
 		o.log.Info("wordsmith phase wrote the batch's lyrics",
 			"event", "wordsmith_done", "sheets", wrote, "want", want,
 			"elapsed_seconds", time.Since(start).Seconds())
@@ -999,6 +1011,19 @@ func (o *Orchestrator) awaitWriter(ctx context.Context, sess *session.Session, s
 		case <-time.After(min(left, writerWaitPoll)):
 		}
 	}
+}
+
+// steeredWhileDown reports a steer the cycle loop has not synced to
+// yet, while the engine is down. A stay-warm cycle's engine already
+// holds the card and plans the new context's opener itself, as it
+// always has.
+func (o *Orchestrator) steeredWhileDown() bool {
+	if o.engineBusy.Load() {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.epoch != o.phasedEpoch
 }
 
 // waitingOnTheWriter reports a cycle with nothing for the engine to

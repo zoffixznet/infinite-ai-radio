@@ -17,13 +17,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   which every sheet came back in English, the writer is left alone for
   a minute before the next round, then two, four, eight and at most 15
   minutes, and the first sheet in the song's language ends the pause.
-  Steering, switching languages and exports never wait for it. Each
-  change of the pause is logged (`lyrics_wrong_language_backoff`).
+  Steering, switching languages and exports are never held up by it:
+  the writer is asked for the first song after a steer or a switch
+  straight away, and a switch of language ends the pause. Each change
+  of the pause is logged (`lyrics_wrong_language_backoff`).
 - While sheets are being dropped for coming back in English, the header
-  shows a red `[wrong language: 5 dropped]` flag, counting them since
-  the last sheet that came back in the song's language, and `status`
-  prints the same. The flag clears when a sheet comes back right, or
-  when the session's languages change.
+  shows a red `[wrong language: 5 dropped]` flag (`[wrong language: 5]`
+  when the terminal is too narrow for the whole line), counting them
+  since the last sheet that came back in the song's language, and
+  `status` prints the same. The flag clears when a sheet comes back
+  right, or when the session's languages change.
 - Lyric sheets are checked for English by a language identifier
   instead of a count of common English words. It also catches English
   written in short phrases or without its little words, which the

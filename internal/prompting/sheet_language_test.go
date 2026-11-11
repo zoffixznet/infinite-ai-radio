@@ -471,7 +471,7 @@ func TestAlwaysEnglishIsDroppedAndTheRoundEnds(t *testing.T) {
 	})
 
 	done := make(chan int, 1)
-	go func() { done <- b.StockLyrics(context.Background(), s, 5, nil) }()
+	go func() { done <- b.StockLyricsRound(context.Background(), s, 5, nil) }()
 	wrote := <-done
 	if wrote != 0 {
 		t.Fatalf("wrote %d English sheets", wrote)
@@ -535,7 +535,7 @@ func TestTheWaitGrowsToItsCapAndEndsWithASheet(t *testing.T) {
 		wrongLanguageWaitMax, wrongLanguageWaitMax, wrongLanguageWaitMax}
 	for round, w := range want {
 		calls := f.lyric.Load()
-		if wrote := b.StockLyrics(context.Background(), s, 10, nil); wrote != 0 {
+		if wrote := b.StockLyricsRound(context.Background(), s, 10, nil); wrote != 0 {
 			t.Fatalf("round %d wrote %d English sheets", round+1, wrote)
 		}
 		if n := f.lyric.Load() - calls; n != int32(roundGivesUpAfter*(1+maxLanguageRetries)) {
@@ -578,7 +578,7 @@ func TestTheWaitDoesNotFollowAnotherLanguage(t *testing.T) {
 	f := &langFake{sheets: []string{englishSheet}, names: []string{tagalogName}}
 	b := langBuilder(t, f, &logs)
 	s := tagalogSession(b)
-	if wrote := b.StockLyrics(context.Background(), s, 1, nil); wrote != 0 {
+	if wrote := b.StockLyricsRound(context.Background(), s, 1, nil); wrote != 0 {
 		t.Fatalf("wrote %d", wrote)
 	}
 	if b.WrongLanguageDrops(s) != 1 || b.WrongLanguageWait(s) == 0 {
@@ -623,14 +623,46 @@ func TestBackgroundFillDropsEnglish(t *testing.T) {
 		defer b.mu.Unlock()
 		return len(b.pending) == 0
 	})
+	if stocked := stockedSheets(b); stocked != 0 {
+		t.Fatalf("%d English sheets were stocked", stocked)
+	}
+	// The header counts it like a round's.
+	waitCond(t, "the drop to be counted", func() bool { return b.WrongLanguageDrops(s) == 1 })
+}
+
+// stockedSheets is how many sheets sit on the builder's shelves.
+func stockedSheets(b *Builder) int {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	stocked := 0
 	for _, q := range b.lyrReady {
 		stocked += len(q)
 	}
-	b.mu.Unlock()
-	if stocked != 0 {
-		t.Fatalf("%d English sheets were stocked", stocked)
+	return stocked
+}
+
+// A sheet the background writer gets right ends the wait and the count
+// of drops, just as one from a round does.
+func TestABackgroundSheetEndsTheWait(t *testing.T) {
+	var logs logSink
+	f := &langFake{sheets: []string{englishSheet}, names: []string{tagalogName}}
+	b := langBuilder(t, f, &logs)
+	s := tagalogSession(b)
+	if wrote := b.StockLyricsRound(context.Background(), s, 1, nil); wrote != 0 {
+		t.Fatalf("wrote %d English sheets", wrote)
+	}
+	if b.WrongLanguageDrops(s) != 1 || b.WrongLanguageWait(s) == 0 {
+		t.Fatal("the round's drop did not count")
+	}
+	f.mu.Lock()
+	f.sheets = []string{tagalogSheet}
+	f.mu.Unlock()
+	b.BuildSpec(context.Background(), s, 150) // nothing stocked: starts a fill
+	waitCond(t, "the fill's sheet to end the wait", func() bool {
+		return b.WrongLanguageWait(s) == 0 && b.WrongLanguageDrops(s) == 0
+	})
+	if stocked := stockedSheets(b); stocked != 1 {
+		t.Fatalf("%d sheets stocked, want the Tagalog one", stocked)
 	}
 }
 
@@ -978,7 +1010,7 @@ func TestAGoodSheetEndsTheCountOfDrops(t *testing.T) {
 	}
 	b := langBuilder(t, f, &logs)
 	s := tagalogSession(b)
-	if wrote := b.StockLyrics(context.Background(), s, 3, nil); wrote != 1 {
+	if wrote := b.StockLyricsRound(context.Background(), s, 3, nil); wrote != 1 {
 		t.Fatalf("wrote %d sheets, want 1", wrote)
 	}
 	if n := f.lyric.Load(); n != 7 {
@@ -995,5 +1027,107 @@ func TestAGoodSheetEndsTheCountOfDrops(t *testing.T) {
 	}
 	if !b.helperUsable() || b.AwaitingLyrics(s) {
 		t.Fatal("the good sheet is not on the shelf")
+	}
+}
+
+// An export stocks its songs once, before its engine starts, with no
+// later round on the card: a sheet dropped for coming back in English
+// is asked for again, until three in a row are dropped. The radio's
+// own round asks for each sheet once and leaves the rest to its next
+// round.
+func TestAnExportAsksAgainForADroppedSheet(t *testing.T) {
+	e := englishSheet
+	// A drop, a good sheet, a drop, then good sheets for good.
+	sheets := []string{e, e, e, tagalogSheet, e, e, e, tagalogSheet}
+
+	var logs logSink
+	f := &langFake{sheets: sheets, names: []string{tagalogName}}
+	b := langBuilder(t, f, &logs)
+	s := tagalogSession(b)
+	if wrote := b.StockLyrics(context.Background(), s, 4, nil); wrote != 4 {
+		t.Fatalf("the export stocked %d of its 4 songs", wrote)
+	}
+	if n := f.lyric.Load(); n != 10 {
+		t.Fatalf("%d lyric calls, want 10: two sheets dropped and asked for again", n)
+	}
+
+	var roundLogs logSink
+	rf := &langFake{sheets: sheets, names: []string{tagalogName}}
+	rb := langBuilder(t, rf, &roundLogs)
+	rs := tagalogSession(rb)
+	if wrote := rb.StockLyricsRound(context.Background(), rs, 4, nil); wrote != 2 {
+		t.Fatalf("the round wrote %d sheets, want 2: each of the 4 asked for once", wrote)
+	}
+	if n := rf.lyric.Load(); n != 8 {
+		t.Fatalf("the round made %d lyric calls, want 8", n)
+	}
+}
+
+// An export whose writer turns to English for good stops asking after
+// three sheets in a row are dropped, sheets written before them or
+// not, and starts the wait only when it wrote nothing.
+func TestAnExportGivesUpAfterThreeDropsInARow(t *testing.T) {
+	var logs logSink
+	f := &langFake{sheets: []string{tagalogSheet, englishSheet}, names: []string{tagalogName}}
+	b := langBuilder(t, f, &logs)
+	s := tagalogSession(b)
+	if wrote := b.StockLyrics(context.Background(), s, 5, nil); wrote != 1 {
+		t.Fatalf("wrote %d sheets, want the one Tagalog sheet", wrote)
+	}
+	if n := f.lyric.Load(); n != int32(1+roundGivesUpAfter*(1+maxLanguageRetries)) {
+		t.Fatalf("%d lyric calls, want %d", n, 1+roundGivesUpAfter*(1+maxLanguageRetries))
+	}
+	if b.WrongLanguageDrops(s) != roundGivesUpAfter || b.WrongLanguageWait(s) != 0 {
+		t.Fatalf("%d drops, wait %v; want %d drops and no wait after a sheet was written",
+			b.WrongLanguageDrops(s), b.WrongLanguageWait(s), roundGivesUpAfter)
+	}
+
+	var allLogs logSink
+	af := &langFake{sheets: []string{englishSheet}, names: []string{tagalogName}}
+	ab := langBuilder(t, af, &allLogs)
+	as := tagalogSession(ab)
+	if wrote := ab.StockLyrics(context.Background(), as, 5, nil); wrote != 0 {
+		t.Fatalf("wrote %d English sheets", wrote)
+	}
+	if n := af.lyric.Load(); n != int32(roundGivesUpAfter*(1+maxLanguageRetries)) {
+		t.Fatalf("%d lyric calls, want %d", n, roundGivesUpAfter*(1+maxLanguageRetries))
+	}
+	if ab.WrongLanguageWait(as) == 0 {
+		t.Fatal("an export that wrote nothing in the song's language started no wait")
+	}
+}
+
+// Only a sheet accepted in a language other than English ends the
+// count of drops. In a session singing Tagalog and English, the
+// English sheets the writer gets right say nothing about its Tagalog:
+// they end the wait - the writer is answering again - but the header
+// keeps counting the Tagalog sheets it drops.
+func TestOnlyASheetInAnotherLanguageEndsTheCount(t *testing.T) {
+	var logs logSink
+	f := &langFake{sheets: []string{englishSheet}, names: []string{tagalogName}}
+	b := langBuilder(t, f, &logs)
+	b.SetLanguages([]string{"Tagalog", "English"})
+	s := wordsmithSession()
+	s.SungLanguages = []string{"Tagalog", "English"}
+	langs := languagesKey(s, Render(s))
+	for range 3 {
+		b.noteWrongLanguage(langs)
+	}
+	b.noteRoundDropped(langs, map[string]int{"Tagalog": 3})
+	if b.WrongLanguageDrops(s) != 3 || b.WrongLanguageWait(s) == 0 {
+		t.Fatalf("set-up: %d drops, wait %v", b.WrongLanguageDrops(s), b.WrongLanguageWait(s))
+	}
+
+	b.noteAccepted(langs, checksLanguage(LyricsRequest{Language: "en", LanguageName: "English"}))
+	if got := b.WrongLanguageDrops(s); got != 3 {
+		t.Fatalf("an English sheet ended the count of Tagalog drops: %d left", got)
+	}
+	if b.WrongLanguageWait(s) != 0 {
+		t.Fatal("an accepted sheet did not end the wait")
+	}
+
+	b.noteAccepted(langs, checksLanguage(LyricsRequest{Language: "tl", LanguageName: "Tagalog"}))
+	if got := b.WrongLanguageDrops(s); got != 0 {
+		t.Fatalf("a Tagalog sheet left %d drops counted", got)
 	}
 }

@@ -289,6 +289,55 @@ func (m tuiModel) pulseBar(width int) string {
 	return b.String()
 }
 
+// renderHeader renders the chrome's top line: name, state badge,
+// flags, volume, underruns. The renderer cuts a line off at the
+// terminal's edge, and the volume and underruns readout at the end of
+// this one would go with it, so a line too wide for the terminal is
+// made narrower: a flag that only repeats the state badge ([paused]
+// while PAUSED) is left out and the wrong-language flag takes its
+// short form, and only a line still too wide is cut.
+func (m *tuiModel) renderHeader() string {
+	st := m.status
+	s := m.styles
+	stateStyle := s.playing
+	if st.State != "playing" {
+		stateStyle = s.waiting
+	}
+	build := func(short bool) string {
+		header := s.title.Render("Infinite AI Radio") + "  " + stateStyle.Render(strings.ToUpper(st.State))
+		if st.Paused && !(short && st.State == "paused") {
+			header += "  " + s.warn.Render("[paused]")
+		}
+		if st.Stopped && !(short && st.State == "stopped") {
+			header += "  " + s.warn.Render("[stopped]")
+		}
+		flag := wrongLanguageFlag(st)
+		if short {
+			flag = shortWrongLanguageFlag(st)
+		}
+		if flag != "" {
+			header += "  " + s.warn.Render(flag)
+		}
+		header += "   " + s.label.Render("vol") + fmt.Sprintf(" %d%%", st.Volume)
+		under := fmt.Sprintf("underruns %d", st.Underruns)
+		if st.Underruns > 0 {
+			header += "   " + s.warn.Render(under)
+		} else {
+			header += "   " + s.muted.Render(under)
+		}
+		return header
+	}
+	header := build(false)
+	if m.width <= 0 || lipgloss.Width(header) <= m.width {
+		return header // the terminal's width is not known before its first report
+	}
+	header = build(true)
+	if lipgloss.Width(header) <= m.width {
+		return header
+	}
+	return lipgloss.NewStyle().MaxWidth(m.width).Render(header)
+}
+
 // renderChrome renders everything above the message backlog: header,
 // now-playing panel, phase/generation/buffer gauges and the separator.
 func (m *tuiModel) renderChrome() string {
@@ -296,29 +345,7 @@ func (m *tuiModel) renderChrome() string {
 	s := m.styles
 	var b strings.Builder
 
-	// Header: name, state badge, flags, volume, underruns.
-	stateStyle := s.playing
-	if st.State != "playing" {
-		stateStyle = s.waiting
-	}
-	header := s.title.Render("Infinite AI Radio") + "  " + stateStyle.Render(strings.ToUpper(st.State))
-	if st.Paused {
-		header += "  " + s.warn.Render("[paused]")
-	}
-	if st.Stopped {
-		header += "  " + s.warn.Render("[stopped]")
-	}
-	if flag := wrongLanguageFlag(st); flag != "" {
-		header += "  " + s.warn.Render(flag)
-	}
-	header += "   " + s.label.Render("vol") + fmt.Sprintf(" %d%%", st.Volume)
-	under := fmt.Sprintf("underruns %d", st.Underruns)
-	if st.Underruns > 0 {
-		header += "   " + s.warn.Render(under)
-	} else {
-		header += "   " + s.muted.Render(under)
-	}
-	b.WriteString(header + "\n")
+	b.WriteString(m.renderHeader() + "\n")
 
 	// Now-playing panel. Its width is fixed and its lines are clipped
 	// rather than wrapped: a title one character too long would

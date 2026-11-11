@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,6 +132,16 @@ type pausableMock struct {
 	wakes      atomic.Int32
 	active     atomic.Bool
 	work       time.Duration
+
+	mu    sync.Mutex
+	specs []engine.Spec // every spec planned, in order
+}
+
+// planned returns the specs planned so far.
+func (m *pausableMock) planned() []engine.Spec {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]engine.Spec(nil), m.specs...)
 }
 
 func (m *pausableMock) Name() string { return "pausable-mock" }
@@ -141,6 +152,9 @@ func (m *pausableMock) Generate(ctx context.Context, spec engine.Spec) (*engine.
 }
 
 func (m *pausableMock) Plan(ctx context.Context, spec engine.Spec) (*engine.Plan, error) {
+	m.mu.Lock()
+	m.specs = append(m.specs, spec)
+	m.mu.Unlock()
 	m.plans.Add(1)
 	if m.work > 0 {
 		time.Sleep(m.work)
