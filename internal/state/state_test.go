@@ -275,3 +275,31 @@ func TestTheDaemonIsNotItsOwnClient(t *testing.T) {
 		t.Fatal("a heartbeat under the daemon's own pid counted as a client")
 	}
 }
+
+// The writer model the radio chose for itself survives a restart, and
+// an empty state directory remembers nothing.
+func TestWriterModelRoundTrip(t *testing.T) {
+	d, err := NewDir(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.WriterModel(); got != "" {
+		t.Fatalf("fresh state remembers %q", got)
+	}
+	if err := d.SetWriterModel("qwen3:4b-instruct"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := NewDir(filepath.Dir(d.Path()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := again.WriterModel(); got != "qwen3:4b-instruct" {
+		t.Fatalf("remembered %q after a reopen", got)
+	}
+	if err := again.SetWriterModel("qwen3:8b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.WriterModel(); got != "qwen3:8b" {
+		t.Fatalf("a replaced choice reads %q", got)
+	}
+}

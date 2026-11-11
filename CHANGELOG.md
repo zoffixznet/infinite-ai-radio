@@ -6,6 +6,31 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The lyric writer's model no longer changes behind your back. With
+  `ollama.model` empty, the radio used whichever model Ollama listed
+  first - the one installed most recently - so a model pulled for
+  something else became the writer, and a small one could answer
+  requests for Tagalog in English half the time. Now the radio chooses
+  once, by a fixed preference (`qwen3:4b-instruct` first; embedding,
+  safety, code, vision and speech models never), and keeps that model
+  in `state/writer-model`. A model named in `ollama.model`, or kept
+  from before, that is no longer installed is reported on the
+  terminal, by `iar doctor` and in the log (`writer_model_missing`)
+  instead of being swapped in silence. `iar doctor` and the log's
+  `ollama_usable` line say which model writes and where it came from.
+- Songs asked for in a language other than English are no longer sung
+  in English. A lyric sheet that comes back in English is asked for
+  again, at most twice, more strictly each time, and one still in
+  English is dropped (logged as `lyrics_wrong_language`); its song
+  gets another sheet, or its words from the music engine in the right
+  language. If the writer keeps answering in English it rests for a
+  few minutes and the terminal says so.
+- A song in a language other than English no longer gets an English
+  name. An English name is asked for again once, and if it is still
+  English the song is named after its own first line.
+
 ## [2.1.8] - 2026-11-03
 
 ### Added

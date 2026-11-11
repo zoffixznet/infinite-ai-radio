@@ -117,6 +117,10 @@ func (a *app) buildBuilder(ctx context.Context, noLLM bool) *prompting.Builder {
 	var oll *prompting.Ollama
 	if a.cfg.Ollama.Enabled && !noLLM {
 		oll = prompting.NewOllama(a.cfg.Ollama.URL, a.cfg.Ollama.Model, a.cfg.Ollama.GPULayers)
+		// With no model configured, the writer is the one the radio
+		// chose before, kept in the state directory - never whatever
+		// the daemon happens to list first.
+		oll.SetModelMemory(a.stateD)
 	}
 	b := prompting.NewBuilder(oll, a.log)
 	if name := a.cfg.LyricsGenerator; name != "" {

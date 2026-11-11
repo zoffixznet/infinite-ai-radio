@@ -38,7 +38,10 @@ func (*Smoothbrain) Generate(ctx context.Context, llm LLM, req LyricsRequest) (s
 		theme = "matching the mood of the music"
 	}
 	user := "Music style: " + req.Style + "\nLyrics theme: " + theme
+	if req.Strict {
+		user += "\nLanguage: " + req.WriteIn() + " only - no English lines."
+	}
 	noThink := false
-	system := fmt.Sprintf(smoothbrainSystem, req.WriteIn())
+	system := fmt.Sprintf(smoothbrainSystem, req.WriteIn()) + req.strictLanguage()
 	return llm.ChatWith(ctx, system, user, ChatOpts{Think: &noThink})
 }

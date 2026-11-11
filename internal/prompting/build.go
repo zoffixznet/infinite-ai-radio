@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,16 @@ type Builder struct {
 	restAfter      time.Time
 	restEarnedIdle bool
 	runCtx         context.Context
+	// wrongLangRun counts the sheets dropped in a row for coming back
+	// in English (see noteWrongLanguage).
+	wrongLangRun int
+	// choiceNoted records that the writer model's choice has been
+	// reported, so a probe that retries does not report it again.
+	choiceNoted bool
+	// notify shows a message where the listener looks (the terminal);
+	// notices raised before it is installed wait in pendingNotices.
+	notify         func(string)
+	pendingNotices []string
 }
 
 // maxOllamaFailures is how many consecutive failed helper calls rest the
@@ -161,15 +172,50 @@ func (b *Builder) ProbeAsync(ctx context.Context) {
 	}()
 }
 
+// SetNotify installs where the builder shows a message the listener
+// should see - the terminal. Notices raised before it is installed are
+// delivered now.
+func (b *Builder) SetNotify(fn func(string)) {
+	b.mu.Lock()
+	b.notify = fn
+	pending := b.pendingNotices
+	b.pendingNotices = nil
+	b.mu.Unlock()
+	if fn != nil {
+		for _, text := range pending {
+			fn(text)
+		}
+	}
+}
+
+// notice shows text to the listener, or keeps it until SetNotify.
+func (b *Builder) notice(text string) {
+	b.mu.Lock()
+	fn := b.notify
+	if fn == nil && len(b.pendingNotices) < 8 {
+		b.pendingNotices = append(b.pendingNotices, text)
+	}
+	b.mu.Unlock()
+	if fn != nil {
+		fn(text)
+	}
+}
+
 // probeOnce runs one usability probe, reporting whether the helper
 // answered.
 func (b *Builder) probeOnce(ctx context.Context) bool {
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	if !b.ollama.Available(probeCtx) {
+		if b.ollama.Choice().NoChatModel {
+			b.log.Warn("no installed helper model can write, using deterministic prompts",
+				"event", "ollama_no_model")
+			return false
+		}
 		b.log.Info("helper model daemon not reachable, using deterministic prompts", "event", "ollama_unavailable")
 		return false
 	}
+	b.noteModelChoice()
 	start := time.Now()
 	if _, err := b.ollama.Chat(probeCtx, "You are a health check.", "Reply with exactly: OK"); err != nil {
 		b.log.Info("helper model too slow or failing, using deterministic prompts",
@@ -180,8 +226,43 @@ func (b *Builder) probeOnce(ctx context.Context) bool {
 	b.usable = true
 	b.mu.Unlock()
 	b.log.Info("helper model usable", "event", "ollama_usable",
-		"model", b.ollama.Model(), "roundtrip_seconds", time.Since(start).Seconds())
+		"model", b.ollama.Model(), "source", b.ollama.Choice().Source,
+		"roundtrip_seconds", time.Since(start).Seconds())
 	return true
+}
+
+// noteModelChoice reports, once, a writer model that is not the one
+// asked for: a configured or remembered model that is no longer
+// installed is said out loud - in the log and on the terminal - rather
+// than swapped in silence, which is how the writer used to change
+// under a listener four times in a month.
+func (b *Builder) noteModelChoice() {
+	b.mu.Lock()
+	noted := b.choiceNoted
+	b.choiceNoted = true
+	b.mu.Unlock()
+	if noted {
+		return
+	}
+	c := b.ollama.Choice()
+	if c.RememberErr != nil {
+		b.log.Warn("could not remember the lyric writer's model; the next start chooses again",
+			"event", "writer_model_remember_failed", "model", c.Model, "error", c.RememberErr.Error())
+	}
+	switch c.MissingSource {
+	case ModelConfigured:
+		b.log.Warn("the configured lyric writer model is not installed; writing with another until it is",
+			"event", "writer_model_missing", "model", c.Missing, "source", c.MissingSource, "using", c.Model)
+		b.notice(fmt.Sprintf("the lyric writer's model %s (ollama.model in the config) is not installed; "+
+			"songs are written with %s until it is installed again or ollama.model is changed", c.Missing, c.Model))
+	case ModelRemembered:
+		b.log.Warn("the lyric writer's model is no longer installed; another was chosen",
+			"event", "writer_model_missing", "model", c.Missing, "source", c.MissingSource, "using", c.Model)
+		b.log.Info("lyric writer model replaced", "event", "writer_model_replaced",
+			"from", c.Missing, "to", c.Model)
+		b.notice(fmt.Sprintf("the lyric writer's model %s is no longer installed; songs are now written with %s, "+
+			"which the radio keeps from here on (set ollama.model in the config to choose another)", c.Missing, c.Model))
+	}
 }
 
 // BuildSpec produces the spec for the session's next track from the
@@ -429,6 +510,10 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 	b.lyrReady[key] = kept
 	b.mu.Unlock()
 	wrote := 0
+	// Sheets dropped for coming back in English are counted for the
+	// round and reported once at its end, however many there were.
+	dropped := map[string]int{}
+	defer func() { b.reportDrops(dropped, wrote) }()
 	for ctx.Err() == nil && b.helperUsable() && (stop == nil || !stop(wrote)) {
 		lang := b.chooseLanguage(s, r)
 		b.mu.Lock()
@@ -457,12 +542,14 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 			LanguageName: lang.Name,
 			AvoidHooks:   hooks,
 		}
-		callCtx, cancel := context.WithTimeout(ctx, gen.Timeout())
-		out, err := gen.Generate(callCtx, b.ollama, req)
-		cancel()
-		out = strings.TrimSpace(out)
-		if len(out) > maxLyricsBytes {
-			out = out[:maxLyricsBytes]
+		out, wrongLanguage, err := b.writeSheet(ctx, gen, req)
+		if wrongLanguage {
+			// The song is not made from this sheet. The round goes on
+			// to the next one; a run of them rests the writer, which
+			// ends the round (see noteWrongLanguage).
+			dropped[req.WriteIn()]++
+			b.noteWrongLanguage(req.WriteIn())
+			continue
 		}
 		if err != nil || out == "" {
 			if ctx.Err() != nil {
@@ -477,6 +564,7 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 			return wrote
 		}
 		b.noteSuccess()
+		b.noteRightLanguage()
 		st := StockedLyrics{Lang: lang, Text: out}
 		// The model is warm from the lyric write: describe the song and
 		// name it in the same breath, both before the sheet counts as
@@ -486,7 +574,7 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 		st.Caption = b.captionSong(capCtx, r.Caption, out)
 		capCancel()
 		nameCtx, nameCancel := context.WithTimeout(ctx, songNameBudget)
-		st.Title, st.Subtitle = b.titleSong(nameCtx, r.Caption, out)
+		st.Title, st.Subtitle = b.titleSong(nameCtx, r.Caption, out, lang)
 		nameCancel()
 		b.mu.Lock()
 		b.lyrReady[key] = append(b.lyrReady[key], st)
@@ -767,12 +855,13 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 		AvoidHooks:   hooks,
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(runCtx, gen.Timeout())
-		defer cancel()
-		out, err := gen.Generate(ctx, b.ollama, req)
-		out = strings.TrimSpace(out)
-		if len(out) > maxLyricsBytes {
-			out = out[:maxLyricsBytes]
+		out, wrongLanguage, err := b.writeSheet(runCtx, gen, req)
+		if wrongLanguage {
+			b.mu.Lock()
+			delete(b.pending, key)
+			b.mu.Unlock()
+			b.noteWrongLanguage(req.WriteIn())
+			return
 		}
 		// One critical section clears pending AND stores the result, so
 		// no buildLyrics call can slip between them and start a
@@ -786,7 +875,7 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 			// this call runs on the processor: slow, but the name has
 			// to come from here or from nowhere.
 			nameCtx, nameCancel := context.WithTimeout(runCtx, chatTimeout)
-			title, subtitle = b.titleSong(nameCtx, r.Caption, out)
+			title, subtitle = b.titleSong(nameCtx, r.Caption, out, lang)
 			nameCancel()
 		}
 		b.mu.Lock()
@@ -813,6 +902,7 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 			return
 		}
 		b.noteSuccess()
+		b.noteRightLanguage()
 		lines, words := 0, 0
 		for _, l := range strings.Split(out, "\n") {
 			l = strings.TrimSpace(l)
@@ -825,6 +915,97 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 		b.log.Info("lyrics ready", "event", "lyrics_ready",
 			"generator", gen.Name(), "sung_lines", lines, "words", words)
 	}()
+}
+
+// maxLanguageRetries is how many more times a sheet that came back in
+// English is asked for, the instruction stricter each time, before it
+// is dropped.
+const maxLanguageRetries = 2
+
+// maxWrongLanguageRun is how many sheets in a row may be dropped for
+// coming back in English before the writer rests (helperRest). A model
+// that cannot write the language would otherwise spend a whole round
+// failing at it, three calls a song; resting, the songs fall to the
+// music engine, which writes words in the song's language by itself.
+const maxWrongLanguageRun = 3
+
+// writeSheet asks gen for one lyric sheet. A sheet asked for in a
+// language other than English that comes back in English is asked for
+// again, at most maxLanguageRetries times, with the language restated
+// and English lines forbidden; one still in English is dropped:
+// wrongLanguage is true and out is empty. Each call gets the
+// generator's own time budget.
+func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req LyricsRequest) (out string, wrongLanguage bool, err error) {
+	check := checksLanguage(req)
+	tag := languageTag(req.Language, req.LanguageName)
+	for attempt := 0; ; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, gen.Timeout())
+		out, err = gen.Generate(callCtx, b.ollama, req)
+		cancel()
+		out = strings.TrimSpace(out)
+		if len(out) > maxLyricsBytes {
+			out = out[:maxLyricsBytes]
+		}
+		if err != nil || out == "" || !check || !readsEnglish(out, tag) {
+			return out, false, err
+		}
+		if attempt >= maxLanguageRetries {
+			return "", true, nil
+		}
+		b.log.Info("lyric sheet came back in English; asking again", "event", "lyrics_wrong_language_retry",
+			"language", req.WriteIn(), "model", b.ollama.Model(), "attempt", attempt+2)
+		req.Strict = true
+	}
+}
+
+// noteWrongLanguage records a sheet dropped for coming back in English
+// and rests the writer after maxWrongLanguageRun in a row. The rest
+// outlasts the card being handed back: the card has nothing to do with
+// a model that cannot write the language.
+func (b *Builder) noteWrongLanguage(lang string) {
+	model := b.ollama.Model()
+	b.log.Info("lyric sheet dropped: it came back in English", "event", "lyrics_wrong_language",
+		"language", lang, "model", model, "attempts", 1+maxLanguageRetries)
+	b.mu.Lock()
+	b.wrongLangRun++
+	rest := b.wrongLangRun >= maxWrongLanguageRun
+	if rest {
+		b.wrongLangRun = 0
+		b.failures = 0
+		b.restAfter = time.Now().Add(helperRest)
+		b.restEarnedIdle = true
+	}
+	b.mu.Unlock()
+	if rest {
+		b.log.Warn("the lyric writer keeps answering in English; resting it", "event", "lyrics_wrong_language_rest",
+			"language", lang, "model", model, "in_a_row", maxWrongLanguageRun, "minutes", helperRest.Minutes())
+		b.notice(fmt.Sprintf("the lyric writer (%s) keeps writing English instead of %s; "+
+			"for the next few minutes the music engine writes the words itself", model, lang))
+	}
+}
+
+// noteRightLanguage ends a run of dropped sheets.
+func (b *Builder) noteRightLanguage() {
+	b.mu.Lock()
+	b.wrongLangRun = 0
+	b.mu.Unlock()
+}
+
+// reportDrops says once, at the end of a wordsmith round, how many of
+// its sheets came back in English and were dropped.
+func (b *Builder) reportDrops(dropped map[string]int, wrote int) {
+	total := 0
+	var langs []string
+	for lang, n := range dropped {
+		total += n
+		langs = append(langs, lang)
+	}
+	if total == 0 {
+		return
+	}
+	slices.Sort(langs)
+	b.log.Warn("lyric sheets came back in English and were dropped", "event", "lyrics_wrong_language_batch",
+		"dropped", total, "wrote", wrote, "languages", strings.Join(langs, ", "), "model", b.ollama.Model())
 }
 
 // hookLine extracts a song's hook: the first sung line of the first

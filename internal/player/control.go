@@ -721,6 +721,12 @@ func (o *Orchestrator) Announce(text string) {
 	o.emit(text)
 }
 
+// Notice shows a message from the radio's own parts - the lyric
+// writer saying its model is missing, say - in the interactive UI.
+func (o *Orchestrator) Notice(text string) {
+	o.emit(text)
+}
+
 // SetLanguageStore installs the sink that persists the vocal-language
 // catalogue and which of its languages are switched off. Without one
 // both still work, they just do not survive a restart.

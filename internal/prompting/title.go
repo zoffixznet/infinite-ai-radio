@@ -131,18 +131,54 @@ func lyricExcerpt(lyrics string, n int) string {
 	return strings.Join(out, "\n")
 }
 
+// titleStrictRule is added to the naming request asked again after a
+// song in another language came back with an English name.
+const titleStrictRule = `
+IMPORTANT: the title must be in %[1]s, made from words of these
+lyrics. The previous title was English and was thrown away; never
+translate the title into English.`
+
 // titleSong names one song from its own words, blocking until the
 // helper answers. It runs where the lyrics are written - on the free
 // graphics card, moments after the words exist - because a name that
 // arrives later is a name that has to be applied to a song someone is
 // already listening to. An empty title means the helper had nothing;
 // callers fall back to the deterministic name and keep it.
-func (b *Builder) titleSong(ctx context.Context, caption, lyrics string) (title, subtitle string) {
+//
+// A song in a language other than English is not given an English
+// name: one that comes back English is asked for once more, more
+// strictly, and if that is English too the song is named after its own
+// first sung line. All of it happens here, in the same round the words
+// are written in, so the song still gets its name once and keeps it.
+func (b *Builder) titleSong(ctx context.Context, caption, lyrics string, lang Language) (title, subtitle string) {
 	if lyrics == "" || lyrics == engine.InstrumentalLyrics || b.ollama == nil {
 		return "", ""
 	}
-	return b.nameFrom(ctx, titleSongSystem,
-		"MUSIC STYLE: "+caption+"\nLYRICS:\n"+lyricExcerpt(lyrics, 14))
+	user := "MUSIC STYLE: " + caption + "\nLYRICS:\n" + lyricExcerpt(lyrics, 14)
+	title, subtitle = b.nameFrom(ctx, titleSongSystem, user)
+	req := LyricsRequest{Language: lang.Code, LanguageName: lang.Name}
+	tag := languageTag(lang.Code, lang.Name)
+	if title == "" || !checksLanguage(req) || !titleReadsEnglish(title, lyrics, tag) {
+		return title, subtitle
+	}
+	b.log.Info("song name came back in English; asking again", "event", "song_name_wrong_language",
+		"language", req.WriteIn(), "title", title, "model", b.ollama.Model())
+	retry, retrySub, _ := b.askName(ctx, titleSongSystem+fmt.Sprintf(titleStrictRule, req.WriteIn()),
+		user+"\nTITLE LANGUAGE: "+req.WriteIn())
+	if retrySub == "" {
+		retrySub = subtitle
+	}
+	if retry != "" && !titleReadsEnglish(retry, lyrics, tag) {
+		return retry, retrySub
+	}
+	if own := titleFromOwnLine(lyrics, tag); own != "" {
+		b.log.Info("song named after its own first line", "event", "song_name_from_lyrics",
+			"language", req.WriteIn(), "title", own, "english_title", title)
+		return own, subtitle
+	}
+	// No line of the song is fit to be its name; the helper's English
+	// name still beats one taken from an English description.
+	return title, subtitle
 }
 
 // titleInstrumental names a piece that has no words, from the
@@ -162,6 +198,19 @@ func (b *Builder) titleInstrumental(ctx context.Context, caption string) (title,
 // consulted - the lyrics for this very song just came back, so the
 // helper is answering.
 func (b *Builder) nameFrom(ctx context.Context, system, user string) (title, subtitle string) {
+	title, subtitle, err := b.askName(ctx, system, user)
+	if title != "" {
+		return title, subtitle
+	}
+	// Said out loud: a whole batch coming out under prompt-derived
+	// names is otherwise a mystery with nothing in the log.
+	b.log.Warn("song not named; it keeps the name from its description",
+		"event", "song_name_failed", "error", err.Error())
+	return "", ""
+}
+
+// askName runs nameFrom's attempts and reports why it got no name.
+func (b *Builder) askName(ctx context.Context, system, user string) (title, subtitle string, err error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		raw, err := b.ollama.ChatWith(ctx, system, user, ChatOpts{
@@ -185,19 +234,14 @@ func (b *Builder) nameFrom(ctx context.Context, system, user string) (title, sub
 		title = sanitizeLine(v.Title, 48)
 		subtitle = sanitizeLine(v.Subtitle, 64)
 		if title != "" {
-			return title, subtitle
+			return title, subtitle, nil
 		}
 		lastErr = errors.New("the helper answered with no name")
 	}
-	// Said out loud: a whole batch coming out under prompt-derived
-	// names is otherwise a mystery with nothing in the log.
-	reason := "unknown"
-	if lastErr != nil {
-		reason = lastErr.Error()
+	if lastErr == nil {
+		lastErr = errors.New("unknown")
 	}
-	b.log.Warn("song not named; it keeps the name from its description",
-		"event", "song_name_failed", "error", reason)
-	return "", ""
+	return "", "", lastErr
 }
 
 // firstChars trims a helper reply for a log line.

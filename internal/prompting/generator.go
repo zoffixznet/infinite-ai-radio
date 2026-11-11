@@ -2,6 +2,7 @@ package prompting
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -44,6 +45,28 @@ type LyricsRequest struct {
 	// AvoidHooks lists hook lines from recent tracks in the same
 	// steering context, so consecutive songs don't share a chorus.
 	AvoidHooks []string
+	// Strict marks a request asked again because the previous answer
+	// came back in English: the generator names the language plainly
+	// and forbids English lines (see strictLanguageRule).
+	Strict bool
+}
+
+// strictLanguageRule is added to a non-English lyric request asked
+// again after an English answer. The language is named twice and an
+// English topic is called out: a small model copies an English topic
+// into the song word for word.
+const strictLanguageRule = `
+IMPORTANT: write this song in %[1]s. The previous attempt came back in
+English and was thrown away. No English lines and no English words,
+except names. If the topic is given in English, say it in %[1]s.`
+
+// strictLanguage returns the system-prompt addition for req, or ""
+// when the request is not a strict one.
+func (r LyricsRequest) strictLanguage() string {
+	if !r.Strict {
+		return ""
+	}
+	return fmt.Sprintf(strictLanguageRule, r.WriteIn())
 }
 
 // English reports whether the lyrics should be written in English,

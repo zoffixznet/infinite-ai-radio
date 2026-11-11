@@ -6,22 +6,28 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// unsuitableModelRe matches installed models that cannot write prose
-// (code, embedding, vision and safety models).
-var unsuitableModelRe = regexp.MustCompile(`(?i)code|embed|rerank|guardian|vision|-vl\b`)
-
 // Ollama is a minimal client for a local Ollama daemon, used only to polish
 // prompts and write short lyrics. The application works fully without it.
 type Ollama struct {
-	url   string
-	model string
-	http  *http.Client
+	url string
+	// configured is the model named in the configuration, empty when
+	// the radio chooses for itself.
+	configured string
+	// memory keeps the radio's own choice across restarts; nil keeps
+	// nothing (a fresh choice every run).
+	memory ModelMemory
+	http   *http.Client
+	// mu guards the resolved model, where it came from, and thinkOK.
+	mu     sync.Mutex
+	model  string
+	choice ModelChoice
 	// gpuLayers governs the num_gpu sent with every call: positive
 	// values put that many layers on the graphics card, -1 lets the
 	// daemon place the model, and 0 - the default - is phase-aware:
@@ -39,8 +45,10 @@ type Ollama struct {
 	thinkOK bool
 }
 
-// NewOllama returns a client for the daemon at url. model may be empty, in
-// which case the first installed model is used. gpuLayers pins the model's
+// NewOllama returns a client for the daemon at url. model names the
+// writer's model; empty lets the radio choose one from the installed
+// models (see chooseWriterModel) and keep it, through the memory set
+// with SetModelMemory. gpuLayers pins the model's
 // GPU placement (see Ollama.gpuLayers); 0 keeps it entirely off the
 // graphics card, which the music engine and the speech-to-text model
 // already fill - a helper load grabbing leftover VRAM between generation
@@ -67,7 +75,7 @@ func (o *Ollama) SetEngineBusy(busy bool) {
 func (o *Ollama) unload() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	model := o.model
+	model := o.Model()
 	if model == "" {
 		return
 	}
@@ -92,9 +100,9 @@ func (o *Ollama) unload() {
 
 func NewOllama(url, model string, gpuLayers int) *Ollama {
 	return &Ollama{
-		url:       strings.TrimRight(url, "/"),
-		model:     model,
-		gpuLayers: gpuLayers,
+		url:        strings.TrimRight(url, "/"),
+		configured: strings.TrimSpace(model),
+		gpuLayers:  gpuLayers,
 		// A backstop only: every call site passes a context with its
 		// own deadline, and those deadlines are the real budgets. Keep
 		// it far above any of them, or it silently caps a caller that
@@ -103,66 +111,81 @@ func NewOllama(url, model string, gpuLayers int) *Ollama {
 	}
 }
 
-// Available checks the daemon is reachable, resolves the model name and
-// records whether the model supports thinking.
+// SetModelMemory installs where the radio keeps the writer model it
+// chose for itself. Call it before the first Available.
+func (o *Ollama) SetModelMemory(m ModelMemory) {
+	o.mu.Lock()
+	o.memory = m
+	o.mu.Unlock()
+}
+
+// Available checks the daemon is reachable, resolves the model once
+// (see resolveLocked) and records whether the model supports thinking.
+// It reports false when the daemon cannot be reached or has no model
+// that can write.
 func (o *Ollama) Available(ctx context.Context) bool {
+	models, ok := o.installed(ctx)
+	if !ok {
+		return false
+	}
+	o.mu.Lock()
+	if o.model == "" && !o.resolveLocked(models) {
+		o.mu.Unlock()
+		return false
+	}
+	model, think := o.model, o.thinkOK
+	o.mu.Unlock()
+	for _, m := range models {
+		if m.Name == model && slices.Contains(m.Capabilities, "thinking") {
+			think = true
+		}
+	}
+	if !think {
+		// Older daemons omit capabilities from /api/tags; /api/show
+		// has carried them longer.
+		think = o.showSupportsThinking(ctx, model)
+	}
+	o.mu.Lock()
+	o.thinkOK = think
+	o.mu.Unlock()
+	return true
+}
+
+// installedModel is one model the daemon lists.
+type installedModel struct {
+	Name         string   `json:"name"`
+	Size         int64    `json:"size"`
+	Capabilities []string `json:"capabilities"`
+}
+
+// installed lists the daemon's models, reporting false when it cannot
+// be asked.
+func (o *Ollama) installed(ctx context.Context) ([]installedModel, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.url+"/api/tags", nil)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	resp, err := o.http.Do(req)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false
+		return nil, false
 	}
 	var tags struct {
-		Models []struct {
-			Name         string   `json:"name"`
-			Capabilities []string `json:"capabilities"`
-		} `json:"models"`
+		Models []installedModel `json:"models"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
-		return false
+		return nil, false
 	}
-	if o.model == "" {
-		if len(tags.Models) == 0 {
-			return false
-		}
-		// Prefer a general model: coder/embedding/vision models write
-		// terrible prose. Only when every installed model looks
-		// special-purpose does the first one win.
-		o.model = tags.Models[0].Name
-		for _, m := range tags.Models {
-			if !unsuitableModelRe.MatchString(m.Name) {
-				o.model = m.Name
-				break
-			}
-		}
-	}
-	for _, m := range tags.Models {
-		if m.Name == o.model {
-			for _, c := range m.Capabilities {
-				if c == "thinking" {
-					o.thinkOK = true
-				}
-			}
-		}
-	}
-	if !o.thinkOK {
-		// Older daemons omit capabilities from /api/tags; /api/show
-		// has carried them longer.
-		o.thinkOK = o.showSupportsThinking(ctx)
-	}
-	return true
+	return tags.Models, true
 }
 
 // showSupportsThinking asks /api/show whether the resolved model
 // advertises the thinking capability (best-effort).
-func (o *Ollama) showSupportsThinking(ctx context.Context) bool {
-	body, err := json.Marshal(map[string]string{"model": o.model})
+func (o *Ollama) showSupportsThinking(ctx context.Context, model string) bool {
+	body, err := json.Marshal(map[string]string{"model": model})
 	if err != nil {
 		return false
 	}
@@ -193,8 +216,23 @@ func (o *Ollama) showSupportsThinking(ctx context.Context) bool {
 	return false
 }
 
-// Model reports the resolved model name.
-func (o *Ollama) Model() string { return o.model }
+// Model reports the resolved model name ("" before Available has
+// resolved one).
+func (o *Ollama) Model() string {
+	if o == nil {
+		return ""
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.model
+}
+
+// Choice reports which model writes and where it came from.
+func (o *Ollama) Choice() ModelChoice {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.choice
+}
 
 // ChatOpts tunes one chat call. Zero values keep the defaults the
 // simple Chat call has always used.
@@ -232,9 +270,12 @@ func (o *Ollama) Chat(ctx context.Context, system, user string) (string, error) 
 
 // ChatWith sends one exchange with per-call options.
 func (o *Ollama) ChatWith(ctx context.Context, system, user string, opts ChatOpts) (string, error) {
-	if o.model == "" && !o.Available(ctx) {
+	if o.Model() == "" && !o.Available(ctx) {
 		return "", fmt.Errorf("ollama unavailable")
 	}
+	o.mu.Lock()
+	model, thinkOK := o.model, o.thinkOK
+	o.mu.Unlock()
 	stream := false
 	options := map[string]any{"temperature": 0.7}
 	switch {
@@ -264,7 +305,7 @@ func (o *Ollama) ChatWith(ctx context.Context, system, user string, opts ChatOpt
 		options["num_ctx"] = opts.NumCtx
 	}
 	payload := map[string]any{
-		"model": o.model,
+		"model": model,
 		"messages": []map[string]string{
 			{"role": "system", "content": system},
 			{"role": "user", "content": user},
@@ -273,7 +314,7 @@ func (o *Ollama) ChatWith(ctx context.Context, system, user string, opts ChatOpt
 		"keep_alive": opts.KeepAliveSeconds,
 		"options":    options,
 	}
-	if o.thinkOK {
+	if thinkOK {
 		// Thinking is strictly opt-in. Left to the model's default, a
 		// thinking model spends its entire num_predict budget on the
 		// thinking channel and returns EMPTY content - measured on this

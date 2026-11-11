@@ -84,6 +84,9 @@ func runPlay(pf playFlags) error {
 	store := session.NewStore(a.paths.SessionsDir())
 	orch := player.New(a.cfg, eng, builder, store, sess, pl, a.log)
 	orch.Timings = a.timings
+	// What the lyric writer needs the listener to know - its model
+	// missing, or writing the wrong language - shows on the terminal.
+	builder.SetNotify(orch.Notice)
 	// Which build is running: the buffer is stamped with it, the status
 	// display shows it, and the phone shows the same string in its
 	// settings.

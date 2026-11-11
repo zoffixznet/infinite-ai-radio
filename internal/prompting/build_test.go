@@ -412,7 +412,7 @@ func TestTrackTitleDeterministicFallback(t *testing.T) {
 	// A builder with no helper names nothing; the fallback is what
 	// ships.
 	b := NewBuilder(nil, nil)
-	if title, _ := b.titleSong(context.Background(), "dark techno", "[Verse]\nrain on the wire"); title != "" {
+	if title, _ := b.titleSong(context.Background(), "dark techno", "[Verse]\nrain on the wire", Language{}); title != "" {
 		t.Fatalf("helperless builder produced a model title: %q", title)
 	}
 }
@@ -426,7 +426,7 @@ func TestSongIsNamedWhereItsWordsAreWritten(t *testing.T) {
 	srv := f.server(t)
 	defer srv.Close()
 	b := probedBuilder(t, srv)
-	title, subtitle := b.titleSong(context.Background(), "dark techno, driving", "[Verse]\nneon rain on the wire")
+	title, subtitle := b.titleSong(context.Background(), "dark techno, driving", "[Verse]\nneon rain on the wire", Language{})
 	if title != "Neon Rain" || subtitle != "dark driving techno" {
 		t.Fatalf("model title = %q / %q", title, subtitle)
 	}
@@ -434,7 +434,7 @@ func TestSongIsNamedWhereItsWordsAreWritten(t *testing.T) {
 		t.Fatalf("json calls = %d; want 1", f.jsonCalls.Load())
 	}
 	// An instrumental has no words to name from.
-	if got, _ := b.titleSong(context.Background(), "dark techno", engine.InstrumentalLyrics); got != "" {
+	if got, _ := b.titleSong(context.Background(), "dark techno", engine.InstrumentalLyrics, Language{}); got != "" {
 		t.Fatalf("instrumental named %q", got)
 	}
 }

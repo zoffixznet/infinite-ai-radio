@@ -210,7 +210,10 @@ type Ollama struct {
 	Enabled bool `json:"enabled"`
 	// URL is the daemon base URL.
 	URL string `json:"url"`
-	// Model names the model to use; empty picks the first installed model.
+	// Model names the lyric writer's model. Empty lets the radio choose
+	// one from the installed models by a fixed preference, once, and
+	// keep it (state/writer-model in the data directory); a model
+	// installed later never replaces it.
 	Model string `json:"model"`
 	// GPULayers pins how much of the helper model goes onto the
 	// graphics card. 0 (the default) follows the music engine: while a

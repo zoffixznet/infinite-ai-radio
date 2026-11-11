@@ -1088,9 +1088,21 @@ sizes.
   later tracks; the deterministic built-in path handles every input on
   its own, so when Ollama is off or unreachable everything still works.
 - `url`: daemon address.
-- `model`: model name to use; empty picks the first installed model.
-  Pin a small, fast instruction-following model here; it is plenty for
-  this job and keeps the refinements timely.
+- `model`: the model that writes lyrics, names songs and reads your
+  steering. A name here always wins. Empty lets the radio choose one
+  from the installed models on its first start and keep it: it
+  prefers `qwen3:4b-instruct`, then another Qwen3 4B or 8B instruct
+  model, then any Qwen3 4B or 8B, and otherwise the largest chat
+  model up to 8 GB; embedding, safety, code, vision and speech models
+  are never chosen. The choice is kept in `state/writer-model` in the
+  data directory, so a model installed later for something else never
+  becomes the writer. `iar doctor` shows the model in use and where it
+  came from. To change it, set a name here, or delete that file to let
+  the radio choose again. A model named here or kept from before that
+  is no longer installed is reported on the terminal, by `iar doctor`
+  and in the log (event `writer_model_missing`), and songs are written
+  with a fresh choice meanwhile; a kept one is replaced by it, a name
+  set here is left as it is.
 - `gpu_layers`: how much of the helper model may go onto the graphics
   card. The default 0 follows the music engine: while a generation
   cycle holds the card the helper stays entirely on the CPU - a helper
@@ -1179,9 +1191,11 @@ started for each generation cycle and shut down again afterwards, so between cyc
 graphics memory and no system memory at all.
 
 **The Ollama model, the radio's other voice.** The steering interpreter
-and the lyric writer run on whatever model your
-[Ollama](https://ollama.com) daemon has installed - a small, fast
-instruction-following model is plenty. The player never downloads
+and the lyric writer run on a model your
+[Ollama](https://ollama.com) daemon has installed - the one set in
+`ollama.model`, or the one the radio chose and kept (see
+[ollama](#ollama)); a small, fast instruction-following model is
+plenty. The player never downloads
 Ollama models, and whichever one you point it at keeps its own license
 terms, which also apply to the lyrics it writes.
 
@@ -1220,6 +1234,17 @@ log, which has the full story including the engine's own output.
   or the system sends - a button, or a seek with the spot it asked for
   and what the radio made of it - in the structured log
   (`logs/iar.log`); look for the lines whose event is `remote_note`.
+- **Songs in the wrong language** - lyrics asked for in a language
+  other than English are checked as they are written. A sheet that
+  comes back in English is asked for again, at most twice, with the
+  language spelled out; one still in English is never sung - the song
+  gets another sheet, or the music engine writes its words in that
+  language itself. A song's name gets the same check, and an English
+  one is replaced by a name from the song's own first line. The log
+  records each dropped sheet with the language and the model (event
+  `lyrics_wrong_language`, with one `lyrics_wrong_language_batch`
+  line per batch). Many of them point at the model: `iar doctor`
+  names the one in use, and `ollama.model` sets another.
 - **Where did the older log lines go?** - each log is capped
   (`log_max_mb`, `engine_log_max_mb`); at its cap it moves to
   `logs/<name>.log.1`, the one before that to `.log.2`, so the two

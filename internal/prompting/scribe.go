@@ -828,11 +828,15 @@ line; the chorus appears at least twice with identical words; every
 other line is fresh (never repeat one sentence over and over).
 Write the lyrics entirely in %s - every sung line, in that language's
 own script. Simple concrete words; stay strictly on the given topic.`, req.WriteIn())
+	system += req.strictLanguage()
 	theme := req.Theme
 	if theme == "" {
 		theme = "matching the mood of the music"
 	}
 	user := "MUSIC STYLE: " + req.Style + "\nLYRICS TOPIC: " + theme
+	if req.Strict {
+		user += "\nLANGUAGE: " + req.WriteIn() + " only - no English lines."
+	}
 	return llm.ChatWith(ctx, system, user, ChatOpts{
 		// The reply cap is a safety net, not a length rule: generous
 		// enough for a full song in scripts that tokenize heavily

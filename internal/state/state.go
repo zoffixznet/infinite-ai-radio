@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -99,6 +100,31 @@ func (d Dir) RemoveEngineStateIf(pid int) {
 	if !ok || st.PID == pid || !PIDAlive(st.PID) {
 		os.Remove(d.enginePath())
 	}
+}
+
+func (d Dir) writerModelFile() string { return filepath.Join(d.path, "writer-model") }
+
+// WriterModel returns the lyric writer's model the radio chose for
+// itself on an earlier start, or "" when it has not chosen one. A
+// model named in the configuration never lands here: this is only the
+// radio's own choice, kept so that a model installed later for some
+// other purpose cannot quietly become the writer.
+func (d Dir) WriterModel() string {
+	data, err := os.ReadFile(d.writerModelFile())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// SetWriterModel remembers the lyric writer's model the radio chose,
+// atomically, so the next start uses the same one.
+func (d Dir) SetWriterModel(name string) error {
+	tmp := d.writerModelFile() + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strings.TrimSpace(name)+"\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, d.writerModelFile())
 }
 
 func (d Dir) sessionFile() string { return filepath.Join(d.path, "session.json") }

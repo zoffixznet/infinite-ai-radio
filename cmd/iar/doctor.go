@@ -200,12 +200,19 @@ func runDoctor() error {
 		check("email", true, "not configured (optional); invite links are shared by hand")
 	}
 
-	// Ollama.
+	// Ollama. The check reads which model the radio remembered but never
+	// stores a choice of its own: that is the radio's to make.
 	oll := prompting.NewOllama(a.cfg.Ollama.URL, a.cfg.Ollama.Model, a.cfg.Ollama.GPULayers)
+	oll.SetModelMemory(prompting.ReadOnlyMemory(a.stateD))
 	octx, ocancel := context.WithTimeout(ctx, 2*time.Second)
-	if oll.Available(octx) {
-		check("ollama", true, "reachable, model "+oll.Model()+" (optional; used only when it responds quickly)")
-	} else {
+	switch {
+	case oll.Available(octx):
+		c := oll.Choice()
+		check("ollama", true, "reachable (optional; used only when it responds quickly)")
+		check("writer model", c.MissingSource != prompting.ModelConfigured, writerModelDetail(c))
+	case oll.Choice().NoChatModel:
+		check("ollama", false, "reachable, but no installed model can write lyrics; install one, for example: ollama pull qwen3:4b-instruct")
+	default:
 		check("ollama", true, "not reachable (optional; deterministic prompt merging is used)")
 	}
 	ocancel()
@@ -214,6 +221,25 @@ func runDoctor() error {
 		fmt.Println("\nnext step: run 'iar setup' (or 'make setup') to install the music engine")
 	}
 	return nil
+}
+
+// writerModelDetail says which model writes the lyrics and why, and
+// what to do about one that has gone missing.
+func writerModelDetail(c prompting.ModelChoice) string {
+	switch c.MissingSource {
+	case prompting.ModelConfigured:
+		return fmt.Sprintf("%s (ollama.model) is not installed; songs are written with %s until it is installed again or ollama.model is changed", c.Missing, c.Model)
+	case prompting.ModelRemembered:
+		return fmt.Sprintf("%s, chosen earlier, is no longer installed; the radio switches to %s on its next start and keeps it (set ollama.model to choose another)", c.Missing, c.Model)
+	}
+	switch c.Source {
+	case prompting.ModelConfigured:
+		return c.Model + " (set by ollama.model)"
+	case prompting.ModelRemembered:
+		return c.Model + " (chosen by the radio and kept; set ollama.model to choose another)"
+	default:
+		return c.Model + " (chosen from the installed models; the radio keeps this choice from its next start; set ollama.model to choose another)"
+	}
 }
 
 // recentUnderruns counts underrun events in the tail of the log file and
