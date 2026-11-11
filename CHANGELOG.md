@@ -6,6 +6,32 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- When the lyric writer keeps answering in English, the songs asked for
+  in another language wait for its words instead of being made from
+  words the music engine invents. The writer is no longer rested after
+  three English sheets in a row, which handed the next songs to the
+  engine; it is asked again. Only the first song after a change may
+  still be worded by the engine, as before. After a round of writing in
+  which every sheet came back in English, the writer is left alone for
+  a minute before the next round, then two, four, eight and at most 15
+  minutes, and the first sheet in the song's language ends the pause.
+  Steering, switching languages and exports never wait for it. Each
+  change of the pause is logged (`lyrics_wrong_language_backoff`).
+- While sheets are being dropped for coming back in English, the header
+  shows a red `[wrong language: 5 dropped]` flag, counting them since
+  the last sheet that came back in the song's language, and `status`
+  prints the same. The flag clears when a sheet comes back right, or
+  when the session's languages change.
+- Lyric sheets are checked for English by a language identifier
+  instead of a count of common English words. It also catches English
+  written in short phrases or without its little words, which the
+  count let through, and a language that spells English words of its
+  own is read as itself without a word list of its own. A sheet is
+  English when it reads as English as a whole, or when two in five of
+  its lines do one by one. Song names are still checked word by word.
+
 ## [2.1.9] - 2026-11-11
 
 ### Fixed

@@ -1202,6 +1202,11 @@ plenty. The player never downloads
 Ollama models, and whichever one you point it at keeps its own license
 terms, which also apply to the lyrics it writes.
 
+**Language identification.** The check that a song asked for in
+another language did not come back in English uses
+[whatlanggo](https://github.com/abadojack/whatlanggo) (MIT), whose
+letter-trigram profiles of 84 languages are compiled into the binary.
+
 **Embedded word data.** The lyric writer embeds two small datasets in
 the binary, used to check syllable counts, rhymes and vocabulary
 offline: the [CMU Pronouncing
@@ -1240,22 +1245,34 @@ log, which has the full story including the engine's own output.
 - **Songs in the wrong language** - lyrics asked for in a language
   other than English are checked as they are written. A sheet that
   comes back in English is asked for again, at most twice, with the
-  language spelled out; one still in English is never sung - the song
-  gets another sheet, or the music engine writes its words in that
-  language itself. A sheet is judged by its English function words
-  ("the", "and", "you", ...), each distinct line counted once, so a
-  chorus with an English line or two is no mark against it however
-  often it comes round; a language's own words that happen to spell
-  one of them ("no" in Spanish, "on" in Finnish) never count, and a
-  language the radio keeps no such list for - Afrikaans, Irish or
-  Turkish, for example - is judged only by English words no other
-  language uses. A song's name gets the same check, and an
-  English one is replaced by a name from the song's own first line.
-  The log
-  records each dropped sheet with the language and the model (event
-  `lyrics_wrong_language`, with one `lyrics_wrong_language_batch`
-  line per batch). Many of them point at the model: `iar doctor`
-  names the one in use, and `ollama.model` sets another.
+  language spelled out; one still in English is dropped and never
+  sung. A sheet is read by a language identifier with all 84 of its
+  languages competing (see [Models and licensing](#models-and-licensing)):
+  it is English when the identifier reads the sheet as a whole as
+  English, or reads two in five of its lines as English one by one.
+  Each distinct line counts once, so a chorus with an English line or
+  two is no mark against it however often it comes round, and a sheet
+  of fewer than 12 sung words is not judged at all. A song's name is
+  checked word by word, and an English one is replaced by a name from
+  the song's own first line.
+
+  When the writer keeps answering in English, the songs wait for it:
+  past the first song after a change, no song is made from words the
+  music engine invents. The header shows a red
+  `[wrong language: 5 dropped]` flag, and `status` prints the same,
+  counting the sheets dropped since the last one that came back in the
+  song's language; it clears when one does, or when the session's
+  languages change. After a round of writing in which every sheet came
+  back in English, the writer is left alone for a minute before it is
+  asked again, then two, four, eight, and at most 15 minutes; the
+  first sheet in the song's language ends the pause. A steer, a switch
+  of language and an export never wait for it. The log records each
+  dropped sheet with the language, the model and what the identifier
+  made of it (event `lyrics_wrong_language`), one
+  `lyrics_wrong_language_batch` line per round, and a
+  `lyrics_wrong_language_backoff` line whenever the pause changes.
+  Many drops point at the model: `iar doctor` names the one in use,
+  and `ollama.model` sets another.
 - **Where did the older log lines go?** - each log is capped
   (`log_max_mb`, `engine_log_max_mb`); at its cap it moves to
   `logs/<name>.log.1`, the one before that to `.log.2`, so the two

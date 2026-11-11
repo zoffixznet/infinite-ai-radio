@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"iar/internal/session"
 )
@@ -46,20 +47,18 @@ We are the flame, we are the light
 We break the chains and win the fight`
 
 func TestTagalogWithSomeEnglishPasses(t *testing.T) {
-	if readsEnglish(tagalogSheet, "tl") {
-		t.Fatalf("a Taglish sheet read as English (share %.3f)", englishShare(sungWords(tagalogSheet), "tl"))
+	if r := readSheet(tagalogSheet); r.readsAsEnglish() {
+		t.Fatalf("a Taglish sheet read as English: %+v", r)
 	}
 }
 
 func TestEnglishSheetFails(t *testing.T) {
-	for _, tag := range []string{"tl", "es", "ru", "pl", ""} {
-		if !readsEnglish(englishSheet, tag) {
-			t.Errorf("an English sheet passed for %q (share %.3f)", tag, englishShare(sungWords(englishSheet), tag))
-		}
+	if r := readSheet(englishSheet); !r.readsAsEnglish() {
+		t.Fatalf("an English sheet passed: %+v", r)
 	}
 	// Vocal runs pad an English song out; they do not make it Tagalog.
 	padded := strings.Repeat("naa-ah-ee-ee-ee\n", 12) + englishSheet
-	if !readsEnglish(padded, "tl") {
+	if !readsEnglish(padded) {
 		t.Fatal("an English sheet padded with vocal runs passed")
 	}
 }
@@ -72,17 +71,22 @@ func TestSectionTagsAreNotSung(t *testing.T) {
 		"[Verse 1]", "[Verse 1 - with the band, it is soft and low]",
 		"[Chorus]", "[Chorus - all of the band and the crowd, so loud]",
 	).Replace(tagalogSheet)
-	if readsEnglish(tagged, "tl") {
+	if readsEnglish(tagged) {
 		t.Fatal("English words inside section tags were counted")
 	}
 	words := sungWords("[Intro - the band]\n[Koro]Hindi ako susuko [ad lib: oh yeah]")
 	if strings.Join(words, " ") != "hindi ako susuko" {
 		t.Fatalf("sung words = %q", words)
 	}
+	lines, n := judgedLines("[Intro - the band]\n[Koro]Hindi ako susuko [ad lib: oh yeah]\n[Koro] Hindi ako susuko!")
+	if len(lines) != 1 || lines[0] != "Hindi ako susuko" || n != 3 {
+		t.Fatalf("judged lines = %q (%d words)", lines, n)
+	}
 }
 
-// Words the requested language spells like an English marker are its
-// own: lyrics in those languages are not English.
+// Lyrics in other languages are not English - the ones that spell
+// English words of their own ("no me" in Spanish, "on" in Polish, "in"
+// in German) included.
 func TestOtherLanguagesPass(t *testing.T) {
 	for tag, sheet := range map[string]string{
 		"es": `No me dejes solo en esta noche fria
@@ -115,16 +119,141 @@ Het is voorbij, het is gedaan`,
 Ты ушёл и не сказал ни слова
 Сердце бьётся только для тебя`,
 	} {
-		if readsEnglish(sheet, tag) {
-			t.Errorf("%s lyrics read as English (share %.3f)", tag, englishShare(sungWords(sheet), tag))
+		if r := readSheet(sheet); r.readsAsEnglish() {
+			t.Errorf("%s lyrics read as English: %+v", tag, r)
 		}
 	}
 }
 
-// A sheet of a few words is too short to tell a language by.
+// A sheet of a few words is too short to tell a language by, however
+// English they are.
 func TestShortSheetsAreNotJudged(t *testing.T) {
-	if readsEnglish("[Chorus]\nI love you", "tl") {
+	if readsEnglish("[Chorus]\nI love you") {
 		t.Fatal("three words were judged")
+	}
+	// Eleven words, every one English; a twelfth makes it a sheet.
+	short := "[Chorus]\nWe are the fire\nWe will never let it go down"
+	if r := readSheet(short); r.Words != minJudgedWords-1 || r.readsAsEnglish() {
+		t.Fatalf("eleven English words were judged: %+v", r)
+	}
+	if !readsEnglish(short + " tonight") {
+		t.Fatal("twelve English words passed")
+	}
+}
+
+// The rule has two ways to call a sheet English, and each is a limit:
+// the whole sheet read as English with enough confidence, or enough of
+// its distinct lines read as English one by one. Below both, and under
+// minJudgedWords whatever the reading, the sheet stands.
+func TestEnglishRuleBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    sheetReading
+		want bool
+	}{
+		{"too short to judge", sheetReading{Words: 11, English: true, Confidence: 1, Lines: 2, EnglishLines: 2}, false},
+		{"whole sheet at the confidence limit", sheetReading{Words: 12, English: true, Confidence: englishSheetConfidence, Lines: 10}, true},
+		{"whole sheet below the confidence limit", sheetReading{Words: 40, English: true, Confidence: 0.149, Lines: 10, EnglishLines: 3}, false},
+		{"lines at the share limit", sheetReading{Words: 40, Lines: 10, EnglishLines: 4}, true},
+		{"lines at the limit, sheet unsure", sheetReading{Words: 40, English: true, Confidence: 0.1, Lines: 10, EnglishLines: 4}, true},
+		{"lines below the share limit", sheetReading{Words: 40, Lines: 10, EnglishLines: 3}, false},
+		{"another language throughout", sheetReading{Words: 40, Lines: 10}, false},
+	} {
+		if got := tc.r.readsAsEnglish(); got != tc.want {
+			t.Errorf("%s: %+v reads as English = %v, want %v", tc.name, tc.r, got, tc.want)
+		}
+	}
+}
+
+// strippedEnglishSheet is englishSheet with every common English
+// function word taken out - what a word count of "the", "and" and
+// "you" cannot see.
+const strippedEnglishSheet = `[Verse 1]
+walk streets night cold
+Holding dreams had
+fire heart will never fade
+will rise above
+
+[Chorus]
+flame, light
+break chains win fight`
+
+// terseEnglishSheet is English in short phrases, with hardly a
+// function word in it.
+const terseEnglishSheet = `[Verse]
+Steel rain falls hard
+Concrete heart, broken glass
+Engines roar, city burns
+Never stop, never fall
+
+[Chorus]
+Rise up, fight back
+Burn bright, stand tall`
+
+// English the whole sheet reads as: running English, English without
+// its function words, and English in short phrases are all caught on
+// the reading of the sheet as a whole.
+func TestEnglishByTheWholeSheet(t *testing.T) {
+	for name, sheet := range map[string]string{
+		"running": englishSheet, "stripped": strippedEnglishSheet, "terse": terseEnglishSheet,
+	} {
+		r := readSheet(sheet)
+		if !r.English || r.Confidence < englishSheetConfidence || !r.readsAsEnglish() {
+			t.Errorf("%s English was not read as English as a whole: %+v", name, r)
+		}
+	}
+}
+
+// halfEnglishSheet is long Tagalog lines with short English ones
+// between them: as a whole it reads as Tagalog, but four of its nine
+// lines are English.
+const halfEnglishSheet = `[Verse 1]
+Naglalakad ako sa ulan ng gabi, hawak ang puso kong sugatan
+We walk the streets tonight
+Sa bawat hakbang may liwanag sa daan na hindi mawawala
+The fire in my heart
+Hindi ako susuko kahit mahirap ang buhay sa mundong ito
+
+[Chorus]
+Ikaw ang tahanan ng puso ko, ikaw ang liwanag ng aking gabi
+We are the flame
+Kahit saan ka man magpunta, nandito lang ako naghihintay
+We break the chains`
+
+// A sheet the identifier reads as another language as a whole is
+// still English when enough of its lines are English one by one.
+func TestEnglishLineByLine(t *testing.T) {
+	r := readSheet(halfEnglishSheet)
+	if r.English && r.Confidence >= englishSheetConfidence {
+		t.Fatalf("the fixture tests nothing: the whole sheet already reads as English: %+v", r)
+	}
+	if r.lineShare() < englishLineShare || !r.readsAsEnglish() {
+		t.Fatalf("a sheet with four English lines in nine passed: %+v", r)
+	}
+}
+
+// fewEnglishSheet is Tagalog with two whole English lines in it: under
+// both limits.
+const fewEnglishSheet = `[Verse 1]
+Naglalakad ako sa ulan ng gabi
+Hawak ang puso kong sugatan pa rin
+Sa bawat hakbang may liwanag sa daan
+Hindi ako susuko kahit mahirap
+We are the flame, we are the light
+
+[Chorus]
+Ikaw ang tahanan ng puso ko
+I will never let you go
+Kahit saan ka man magpunta
+You are the fire in my soul`
+
+func TestAFewEnglishLinesPass(t *testing.T) {
+	r := readSheet(fewEnglishSheet)
+	if r.EnglishLines == 0 {
+		t.Fatalf("the fixture tests nothing: no line reads as English: %+v", r)
+	}
+	if r.readsAsEnglish() {
+		t.Fatalf("a Tagalog sheet with two English lines read as English: %+v", r)
 	}
 }
 
@@ -322,10 +451,12 @@ func TestEnglishSheetIsAskedForAgain(t *testing.T) {
 	}
 }
 
-// A writer that only ever answers in English never gets a sheet sung:
-// each is dropped after two retries, the round goes on and then ends
-// - it neither stalls nor loops - and the drops are logged, the batch
-// once.
+// A writer that only ever answers in English never gets a sheet sung,
+// and its songs never fall to words the music engine invents: each
+// sheet is dropped after two retries, the round gives up after
+// roundGivesUpAfter of them - it neither stalls nor loops - and the
+// writer is asked again after a wait, while the songs keep waiting for
+// it. The drops are logged, the batch once, and the wait once.
 func TestAlwaysEnglishIsDroppedAndTheRoundEnds(t *testing.T) {
 	var logs logSink
 	f := &langFake{sheets: []string{englishSheet}, names: []string{tagalogName}}
@@ -345,45 +476,124 @@ func TestAlwaysEnglishIsDroppedAndTheRoundEnds(t *testing.T) {
 	if wrote != 0 {
 		t.Fatalf("wrote %d English sheets", wrote)
 	}
-	if n := f.lyric.Load(); n != int32(maxWrongLanguageRun*(1+maxLanguageRetries)) {
-		t.Fatalf("%d lyric calls, want %d", n, maxWrongLanguageRun*(1+maxLanguageRetries))
+	if n := f.lyric.Load(); n != int32(roundGivesUpAfter*(1+maxLanguageRetries)) {
+		t.Fatalf("%d lyric calls, want %d", n, roundGivesUpAfter*(1+maxLanguageRetries))
 	}
 	if f.naming.Load() != 0 {
 		t.Fatal("a dropped sheet's song was named")
 	}
 	drops := logs.events("lyrics_wrong_language")
-	if len(drops) != maxWrongLanguageRun {
-		t.Fatalf("%d drops logged, want %d", len(drops), maxWrongLanguageRun)
+	if len(drops) != roundGivesUpAfter {
+		t.Fatalf("%d drops logged, want %d", len(drops), roundGivesUpAfter)
 	}
 	if drops[0]["language"] != "Tagalog" || drops[0]["model"] != "test-model" {
 		t.Fatalf("drop record = %v", drops[0])
 	}
+	if c, ok := drops[0]["english_confidence"].(float64); !ok || c < englishSheetConfidence {
+		t.Fatalf("drop record without the reading: %v", drops[0])
+	}
 	batch := logs.events("lyrics_wrong_language_batch")
-	if len(batch) != 1 || batch[0]["dropped"] != float64(maxWrongLanguageRun) || batch[0]["languages"] != "Tagalog" {
+	if len(batch) != 1 || batch[0]["dropped"] != float64(roundGivesUpAfter) || batch[0]["languages"] != "Tagalog" {
 		t.Fatalf("batch summary = %v", batch)
 	}
-	if len(logs.events("lyrics_wrong_language_rest")) != 1 {
-		t.Fatal("the rest was not logged")
+	waits := logs.events("lyrics_wrong_language_backoff")
+	if len(waits) != 1 || waits[0]["minutes"] != 1.0 || waits[0]["language"] != "Tagalog" {
+		t.Fatalf("wait records = %v", waits)
 	}
 	mu.Lock()
-	if len(notes) != 1 || !strings.Contains(notes[0], "English instead of Tagalog") {
+	if len(notes) != 1 || !strings.Contains(notes[0], "English instead of Tagalog") ||
+		!strings.Contains(notes[0], "never sung") {
 		t.Fatalf("terminal notices = %q", notes)
 	}
 	mu.Unlock()
-	// Resting, the writer is not awaited: the planner goes on with the
-	// engine's own words, which the engine writes in the tagged
-	// language - nothing waits on a writer that cannot deliver.
-	if b.helperUsable() || b.AwaitingLyrics(s) {
-		t.Fatal("the writer still holds the planner up")
+	// Nothing rests the writer, and the songs wait for it: the planner
+	// is held up, never handed the engine's own words.
+	if !b.helperUsable() || !b.AwaitingLyrics(s) {
+		t.Fatal("the planner is no longer waiting for the writer")
 	}
-	b.SetEngineBusy(false) // the card coming back does not end this rest
-	if b.helperUsable() {
-		t.Fatal("handing the card back ended a rest earned by language")
+	if got := b.WrongLanguageDrops(s); got != roundGivesUpAfter {
+		t.Fatalf("%d drops counted, want %d", got, roundGivesUpAfter)
 	}
-	spec := b.BuildSpec(context.Background(), s, 150)
-	if spec.Lyrics != "" || spec.VocalLanguage != "tl" || !strings.Contains(spec.SampleQuery, "sung in Tagalog") {
-		t.Fatalf("the song fell back wrongly: lyrics %q language %q query %q",
-			firstLine(spec.Lyrics), spec.VocalLanguage, spec.SampleQuery)
+	if wait := b.WrongLanguageWait(s); wait <= 0 || wait > wrongLanguageWaitFirst {
+		t.Fatalf("wait before the next round = %v, want up to %v", wait, wrongLanguageWaitFirst)
+	}
+	if len(logs.events("lyrics_wrong_language_rest")) != 0 {
+		t.Fatal("the writer was rested")
+	}
+}
+
+// Every round whose sheets all come back in English doubles the wait
+// before the next, from a minute up to a quarter of an hour, logged
+// once per change; the first sheet accepted ends it, and with it the
+// count of drops.
+func TestTheWaitGrowsToItsCapAndEndsWithASheet(t *testing.T) {
+	var logs logSink
+	f := &langFake{sheets: []string{englishSheet}, names: []string{tagalogName}}
+	b := langBuilder(t, f, &logs)
+	s := tagalogSession(b)
+	want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute,
+		wrongLanguageWaitMax, wrongLanguageWaitMax, wrongLanguageWaitMax}
+	for round, w := range want {
+		calls := f.lyric.Load()
+		if wrote := b.StockLyrics(context.Background(), s, 10, nil); wrote != 0 {
+			t.Fatalf("round %d wrote %d English sheets", round+1, wrote)
+		}
+		if n := f.lyric.Load() - calls; n != int32(roundGivesUpAfter*(1+maxLanguageRetries)) {
+			t.Fatalf("round %d made %d lyric calls", round+1, n)
+		}
+		b.mu.Lock()
+		got := b.wrongLang.wait
+		b.mu.Unlock()
+		if got != w {
+			t.Fatalf("after round %d the wait is %v, want %v", round+1, got, w)
+		}
+	}
+	if n := len(logs.events("lyrics_wrong_language_backoff")); n != 5 {
+		t.Fatalf("the wait was logged %d times, want once for each of its 5 values", n)
+	}
+	if got := b.WrongLanguageDrops(s); got != len(want)*roundGivesUpAfter {
+		t.Fatalf("%d drops counted, want %d", got, len(want)*roundGivesUpAfter)
+	}
+
+	f.mu.Lock()
+	f.sheets = []string{tagalogSheet}
+	f.mu.Unlock()
+	if wrote := b.StockLyrics(context.Background(), s, 1, nil); wrote != 1 {
+		t.Fatalf("wrote %d Tagalog sheets, want 1", wrote)
+	}
+	if wait, drops := b.WrongLanguageWait(s), b.WrongLanguageDrops(s); wait != 0 || drops != 0 {
+		t.Fatalf("after a Tagalog sheet: wait %v, %d drops; want neither", wait, drops)
+	}
+	ends := logs.events("lyrics_wrong_language_backoff")
+	if len(ends) != 6 || ends[5]["minutes"] != 0.0 {
+		t.Fatalf("the end of the wait was not logged: %v", ends)
+	}
+}
+
+// The count and the wait belong to the languages they were earned in:
+// a session that moves to another language starts with neither, and
+// so does one switched back.
+func TestTheWaitDoesNotFollowAnotherLanguage(t *testing.T) {
+	var logs logSink
+	f := &langFake{sheets: []string{englishSheet}, names: []string{tagalogName}}
+	b := langBuilder(t, f, &logs)
+	s := tagalogSession(b)
+	if wrote := b.StockLyrics(context.Background(), s, 1, nil); wrote != 0 {
+		t.Fatalf("wrote %d", wrote)
+	}
+	if b.WrongLanguageDrops(s) != 1 || b.WrongLanguageWait(s) == 0 {
+		t.Fatal("the drop did not count")
+	}
+	spanish := s.Snapshot()
+	spanish.SungLanguages = []string{"Spanish"}
+	if b.WrongLanguageDrops(spanish) != 0 || b.WrongLanguageWait(spanish) != 0 {
+		t.Fatal("Tagalog's drops followed the session to Spanish")
+	}
+	if b.WrongLanguageDrops(s) != 0 || b.WrongLanguageWait(s) != 0 {
+		t.Fatal("the drops came back with Tagalog")
+	}
+	if b.WrongLanguageDrops(wordsmithSession()) != 0 {
+		t.Fatal("an English session counts drops")
 	}
 }
 
@@ -482,8 +692,8 @@ func TestStillEnglishNameFallsBackToTheFirstLine(t *testing.T) {
 // Love songs in languages the music engine has no tag for, whose own
 // core words spell English markers: "is", "in", "my", "so", "was",
 // "by" in Afrikaans; "an", "a", "i", "is" in Irish; "i", "a", "he",
-// "me", "no" in Maori and Hawaiian. On the full marker list each of
-// these read as English.
+// "me", "no" in Maori and Hawaiian. A count of English words read each
+// of these as English.
 var uncheckedSheets = map[string]string{
 	"Afrikaans": `[Verse 1]
 My hart is vol van jou
@@ -555,9 +765,10 @@ A hiki i ka wa e hui hou ai
 No oe wale no keia mele`,
 }
 
-// A language the engine has no tag for is judged only by the English
-// words no other language spells: its own words never count against
-// it, and an English sheet is still caught.
+// Lyrics in languages the music engine has no tag for are not English
+// either, and an English name on such a song is still caught: the name
+// is read word by word, by the English words no other language
+// spells.
 func TestUncheckedLanguagesPass(t *testing.T) {
 	for name, sheet := range uncheckedSheets {
 		tag := languageTag("", name)
@@ -567,22 +778,17 @@ func TestUncheckedLanguagesPass(t *testing.T) {
 		if !checksLanguage(LyricsRequest{LanguageName: name}) {
 			t.Fatalf("%s is not checked at all", name)
 		}
-		if readsEnglish(sheet, tag) {
-			t.Errorf("%s lyrics read as English (share %.3f)", name, englishShare(judgedWords(sheet), tag))
+		if r := readSheet(sheet); r.readsAsEnglish() {
+			t.Errorf("%s lyrics read as English: %+v", name, r)
 		}
 		if !titleReadsEnglish("Fire Within", sheet, tag) {
 			t.Errorf("an English name passed for a %s song", name)
 		}
 	}
-	// The same is true of a tagged Latin-alphabet language whose words
-	// were never checked against the markers.
-	if calibratedTag("tr") || calibratedTag("") {
-		t.Fatal("an unchecked language is judged on the full list")
-	}
-	if !readsEnglish(englishSheet, "tr") || !readsEnglish(englishSheet, "") {
-		t.Fatal("an English sheet passed for an unchecked language")
-	}
 	// A name of the language's own short words is its own.
+	if calibratedTag("tr") || calibratedTag("") {
+		t.Fatal("an unchecked language's name is judged on the full list")
+	}
 	if titleReadsEnglish("Die Pad Huis Toe", uncheckedSheets["Afrikaans"], "") {
 		t.Fatal("an Afrikaans name read as English")
 	}
@@ -608,8 +814,8 @@ Han sanoi etta rakkaus on vahva
 Me uskottiin siihen koko kesan
 Ja jos maailma on kylma
 Me sytytetaan tulen uudestaan`
-	if readsEnglish(sheet, "fi") {
-		t.Fatalf("Finnish lyrics read as English (share %.3f)", englishShare(judgedWords(sheet), "fi"))
+	if r := readSheet(sheet); r.readsAsEnglish() {
+		t.Fatalf("Finnish lyrics read as English: %+v", r)
 	}
 }
 
@@ -649,18 +855,67 @@ I will never let you go
 Kahit saan ka man magpunta
 You are the fire in my soul`
 
+// heavyChorusSheet is Tagalog verses with a chorus three quarters
+// English, sung three times.
+const heavyChorusSheet = `[Verse 1]
+Naglalakad ako sa ulan ng gabi
+Hawak ang puso kong sugatan pa rin
+Sa bawat hakbang may liwanag sa daan
+Hindi ako susuko kahit mahirap
+
+[Chorus]
+We are the flame, we are the light
+We break the chains and win the fight
+The fire in my heart will never fade
+Ikaw ang tahanan ng puso ko
+
+[Verse 2]
+Tinatago ko 'to sa loob ng dibdib
+'Di mo makikita ang luha sa mata
+Gagawin ko lahat para sa ating dalawa
+Ganda ng umaga sa piling mo
+
+[Chorus]
+We are the flame, we are the light
+We break the chains and win the fight
+The fire in my heart will never fade
+Ikaw ang tahanan ng puso ko
+
+[Chorus]
+We are the flame, we are the light
+We break the chains and win the fight
+The fire in my heart will never fade
+Ikaw ang tahanan ng puso ko`
+
 // A chorus is one part of the song however often it comes round: its
 // English lines count once.
 func TestRepeatedChorusCountsOnce(t *testing.T) {
-	if every := englishShare(sungWords(taglishChorusSheet), "tl"); every < englishShareLimit {
-		t.Fatalf("the fixture tests nothing: with every repeat counted it scores only %.3f", every)
+	for name, sheet := range map[string]string{"light": taglishChorusSheet, "heavy": heavyChorusSheet} {
+		// Every sung line, repeats and all, the way the sheet is sung.
+		var sung []string
+		english := 0
+		for _, line := range strings.Split(sheet, "\n") {
+			if line = strings.TrimSpace(sectionTagRe.ReplaceAllString(line, " ")); line != "" {
+				sung = append(sung, line)
+				if en, _ := identifiedEnglish(line); en {
+					english++
+				}
+			}
+		}
+		r := readSheet(sheet)
+		if r.Lines >= len(sung) {
+			t.Fatalf("%s: %d judged lines of %d sung; the repeats were counted", name, r.Lines, len(sung))
+		}
+		if r.readsAsEnglish() {
+			t.Errorf("%s: a Tagalog sheet with an English chorus read as English: %+v", name, r)
+		}
+		if name == "heavy" && float64(english)/float64(len(sung)) < englishLineShare {
+			t.Fatalf("the fixture tests nothing: with every repeat counted only %d of %d lines are English",
+				english, len(sung))
+		}
 	}
-	if readsEnglish(taglishChorusSheet, "tl") {
-		t.Fatalf("a Tagalog sheet with two English chorus lines read as English (share %.3f)",
-			englishShare(judgedWords(taglishChorusSheet), "tl"))
-	}
-	// A repeated English chorus does not hide English verses either.
-	if !readsEnglish(englishSheet+"\n\n[Chorus]\nKahit saan ka man magpunta\nKahit saan ka man magpunta", "tl") {
+	// A repeated Tagalog chorus does not hide English verses either.
+	if !readsEnglish(englishSheet + "\n\n[Chorus]\nKahit saan ka man magpunta\nKahit saan ka man magpunta") {
 		t.Fatal("an English sheet with a Tagalog line passed")
 	}
 }
@@ -679,21 +934,11 @@ Ano ba to, bakit ganito
 Hindi ko alam kung saan to
 Ikaw lang, ikaw lang no
 Ikaw ang mahal ko, totoo to`
-	if !calibratedTag("tl") {
-		t.Fatal("Tagalog is not judged on the full marker list it was measured on")
+	if r := readSheet(sheet); r.readsAsEnglish() {
+		t.Fatalf("Tagalog's own to/no read as English: %+v", r)
 	}
-	words := judgedWords(sheet)
-	n := 0
-	for _, w := range words {
-		if w == "to" || w == "no" {
-			n++
-		}
-	}
-	if share := float64(n) / float64(len(words)); share < englishShareLimit {
-		t.Fatalf("the fixture tests nothing: its to/no share is only %.3f", share)
-	}
-	if readsEnglish(sheet, "tl") {
-		t.Fatalf("Tagalog's own to/no read as English (share %.3f)", englishShare(words, "tl"))
+	if titleReadsEnglish("Ano Ba To", sheet, "tl") {
+		t.Fatal("a Tagalog name with its own to read as English")
 	}
 }
 
@@ -719,28 +964,36 @@ func TestUncheckedLanguageSheetIsKept(t *testing.T) {
 	}
 }
 
-// One sheet that comes back right ends a run of drops: only drops in a
-// row rest the writer, not a few scattered over a long session.
-func TestAGoodSheetEndsARunOfDrops(t *testing.T) {
+// A sheet that comes back right ends the count of drops, and a round
+// with one in it is not followed by a wait: only a round whose every
+// sheet came back in English slows the asking down. Each sheet the
+// round is missing is asked for once.
+func TestAGoodSheetEndsTheCountOfDrops(t *testing.T) {
 	var logs logSink
 	e := englishSheet
 	f := &langFake{
-		// One drop, a good sheet, two drops, a good sheet.
-		sheets: []string{e, e, e, tagalogSheet, e, e, e, e, e, e, taglishChorusSheet},
+		// A drop, a good sheet, a drop.
+		sheets: []string{e, e, e, tagalogSheet, e},
 		names:  []string{tagalogName},
 	}
 	b := langBuilder(t, f, &logs)
 	s := tagalogSession(b)
-	if wrote := b.StockLyrics(context.Background(), s, 2, nil); wrote != 2 {
-		t.Fatalf("wrote %d sheets, want 2", wrote)
+	if wrote := b.StockLyrics(context.Background(), s, 3, nil); wrote != 1 {
+		t.Fatalf("wrote %d sheets, want 1", wrote)
 	}
-	if n := len(logs.events("lyrics_wrong_language")); n != 3 {
-		t.Fatalf("%d drops logged, want 3", n)
+	if n := f.lyric.Load(); n != 7 {
+		t.Fatalf("%d lyric calls; three sheets asked for once each come to 7", n)
 	}
-	if rest := logs.events("lyrics_wrong_language_rest"); len(rest) != 0 {
-		t.Fatalf("three drops with a good sheet between them rested the writer: %v", rest)
+	if n := len(logs.events("lyrics_wrong_language")); n != 2 {
+		t.Fatalf("%d drops logged, want 2", n)
 	}
-	if !b.helperUsable() {
-		t.Fatal("the writer is resting")
+	if got := b.WrongLanguageDrops(s); got != 1 {
+		t.Fatalf("%d drops counted; the good sheet should have ended the count before the last", got)
+	}
+	if b.WrongLanguageWait(s) != 0 || len(logs.events("lyrics_wrong_language_backoff")) != 0 {
+		t.Fatal("a round with a good sheet in it is followed by a wait")
+	}
+	if !b.helperUsable() || b.AwaitingLyrics(s) {
+		t.Fatal("the good sheet is not on the shelf")
 	}
 }

@@ -296,7 +296,7 @@ func (m *tuiModel) renderChrome() string {
 	s := m.styles
 	var b strings.Builder
 
-	// Header: name, state badge, volume, underruns.
+	// Header: name, state badge, flags, volume, underruns.
 	stateStyle := s.playing
 	if st.State != "playing" {
 		stateStyle = s.waiting
@@ -307,6 +307,9 @@ func (m *tuiModel) renderChrome() string {
 	}
 	if st.Stopped {
 		header += "  " + s.warn.Render("[stopped]")
+	}
+	if flag := wrongLanguageFlag(st); flag != "" {
+		header += "  " + s.warn.Render(flag)
 	}
 	header += "   " + s.label.Render("vol") + fmt.Sprintf(" %d%%", st.Volume)
 	under := fmt.Sprintf("underruns %d", st.Underruns)

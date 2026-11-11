@@ -482,6 +482,11 @@ func (o *Orchestrator) cycleLoop(ctx context.Context) {
 func (o *Orchestrator) runCycle(ctx context.Context, failures, oomStreak *int) {
 	pe := o.phasedEng()
 	o.wordsmithPhase(ctx)
+	if o.waitingOnTheWriter() {
+		// The engine stays down; the next cycle starts with the
+		// writer's wait, and the round after it.
+		return
+	}
 	// lyricStarved is set when planning runs out of written words; the
 	// defer hands the card back to the wordsmith instead of staying
 	// warm.
@@ -951,11 +956,72 @@ func (o *Orchestrator) wordsmithPhase(ctx context.Context) {
 		}
 		return
 	}
+	// A writer whose last round came back in English throughout is
+	// asked again only once its wait is over. The round is held here,
+	// before it starts, and the songs wait with it; a steer, a switch
+	// of language or an export ends the wait at once. The opener does
+	// not wait: it is the one song whose words the engine may write,
+	// and a fresh context is not kept silent for the writer's sake.
+	o.mu.Lock()
+	opener := o.rung == 0
+	o.mu.Unlock()
+	if !opener && !o.awaitWriter(phaseCtx, sess, stop) {
+		return
+	}
 	if wrote := o.builder.StockLyrics(phaseCtx, sess, want, stop); wrote > 0 {
 		o.log.Info("wordsmith phase wrote the batch's lyrics",
 			"event", "wordsmith_done", "sheets", wrote, "want", want,
 			"elapsed_seconds", time.Since(start).Seconds())
 	}
+}
+
+// writerWaitPoll is how often a wait for the writer looks for a steer
+// or an export that ends it.
+const writerWaitPoll = 500 * time.Millisecond
+
+// awaitWriter waits out the pause the builder keeps after a round
+// whose every sheet came back in English (see
+// Builder.WrongLanguageWait). It reports false when the wait was cut
+// short - the context ended, or stop says the round is no longer
+// wanted - and the round should not start.
+func (o *Orchestrator) awaitWriter(ctx context.Context, sess *session.Session, stop func(wrote int) bool) bool {
+	for {
+		left := o.builder.WrongLanguageWait(sess)
+		if left <= 0 {
+			return true
+		}
+		if stop(0) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(left, writerWaitPoll)):
+		}
+	}
+}
+
+// waitingOnTheWriter reports a cycle with nothing for the engine to
+// do: past the opener, no plan waits for its audio, and the writer has
+// no words for the next song because its last round came back in
+// English throughout and the next is not due yet. Waking the engine
+// then would only load it to put it down again.
+func (o *Orchestrator) waitingOnTheWriter() bool {
+	if o.engineBusy.Load() {
+		return false
+	}
+	o.mu.Lock()
+	// A steer since the last sync starts the new context at its opener.
+	opener := o.rung == 0 || o.epoch != o.phasedEpoch
+	o.mu.Unlock()
+	epoch, sess := o.snapshotSession()
+	if opener || sess == nil || !sess.Vocal {
+		return false
+	}
+	if planned, _ := o.Buffer.PlanStats(epoch); planned > 0 {
+		return false
+	}
+	return o.builder.WrongLanguageWait(sess) > 0 && o.builder.AwaitingLyrics(sess)
 }
 
 // wordsmithBudget is a pure backstop against a wedged helper; the real

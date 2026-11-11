@@ -6,7 +6,8 @@ go 1.26
 // bubbles provides its text input widget, lipgloss styles the UI, cobra
 // implements the CLI, godbus provides the MPRIS desktop integration,
 // x/crypto hashes account passwords and x/term reads them without
-// echoing. Everything else is stdlib.
+// echoing, and whatlanggo tells which language a lyric sheet is
+// written in. Everything else is stdlib.
 require (
 	charm.land/bubbles/v2 v2.2.0
 	charm.land/bubbletea/v2 v2.0.9
@@ -14,6 +15,7 @@ require (
 
 require (
 	charm.land/lipgloss/v2 v2.0.5
+	github.com/abadojack/whatlanggo v1.0.1
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.55.0

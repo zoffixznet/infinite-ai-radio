@@ -114,6 +114,11 @@ type Status struct {
 	WakeBelow    int
 	StoreTarget  int
 	NextBatchIn  time.Duration
+	// WrongLanguageDrops counts the lyric sheets dropped for coming
+	// back in English since the last one accepted in a language other
+	// than English; zero when none were, and again after a change of
+	// the session's languages.
+	WrongLanguageDrops int
 	// WordsmithWant/WordsmithWrote report a wordsmith round in
 	// progress: the writer holding the card, writing the coming
 	// batch's words. Zero when no round is running.

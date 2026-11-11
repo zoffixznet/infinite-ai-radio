@@ -283,10 +283,24 @@ func sungIn(states []player.LanguageState) string {
 	return strings.Join(on, ", ")
 }
 
+// wrongLanguageFlag is the header's flag while the lyric writer's
+// sheets come back in English and are dropped: how many since the last
+// one accepted in the song's language. Empty while there are none.
+func wrongLanguageFlag(st player.Status) string {
+	if st.WrongLanguageDrops <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("[wrong language: %d dropped]", st.WrongLanguageDrops)
+}
+
 // statusText renders a multi-line status snapshot.
 func statusText(st player.Status) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "state:    %s\n", st.State)
+	state := st.State
+	if flag := wrongLanguageFlag(st); flag != "" {
+		state += "  " + flag
+	}
+	fmt.Fprintf(&b, "state:    %s\n", state)
 	if st.Phase != "" && st.Phase != "playing" {
 		fmt.Fprintf(&b, "phase:    %s (%s elapsed, usually ~%s)\n",
 			st.Phase, st.PhaseElapsed.Round(time.Second), st.PhaseExpected.Round(time.Second))

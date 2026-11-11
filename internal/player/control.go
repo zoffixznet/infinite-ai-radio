@@ -601,13 +601,16 @@ func (o *Orchestrator) Status() Status {
 		Tweaks:          append([]session.Entry(nil), o.sess.Tweaks...),
 		Vocal:           o.sess.Vocal,
 		LyricsGenerator: o.builder.GeneratorName(o.sess),
-		Volume:          int(o.volume.Load()),
-		Paused:          o.paused,
-		Stopped:         o.stopped,
-		Underruns:       o.ring.Underruns(),
-		GenCount:        o.genCount,
-		LastGenTime:     o.lastGen,
-		Exporting:       o.exporting,
+		// Sheets the writer sent back in English, dropped since the
+		// last one in the song's language.
+		WrongLanguageDrops: o.builder.WrongLanguageDrops(o.sess),
+		Volume:             int(o.volume.Load()),
+		Paused:             o.paused,
+		Stopped:            o.stopped,
+		Underruns:          o.ring.Underruns(),
+		GenCount:           o.genCount,
+		LastGenTime:        o.lastGen,
+		Exporting:          o.exporting,
 	}
 	if o.eng != nil {
 		st.EngineName = o.eng.Name()

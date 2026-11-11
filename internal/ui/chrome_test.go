@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -76,5 +77,43 @@ func TestChromeAlwaysDrawsTheGenerationRow(t *testing.T) {
 		if !strings.Contains(out, "gen ") {
 			t.Errorf("no generation row for %+v:\n%s", st, out)
 		}
+	}
+}
+
+// csiRe matches a terminal colour sequence.
+var csiRe = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// headerLine renders the chrome's top line, and that line as plain text.
+func headerLine(st player.Status) (styled, plain string) {
+	m := tuiModel{status: st, styles: newStyles(), width: 78}
+	styled, _, _ = strings.Cut(m.renderChrome(), "\n")
+	return styled, csiRe.ReplaceAllString(styled, "")
+}
+
+// While the lyric writer's sheets come back in English and are dropped,
+// the header says how many, in the warning colour of its other flags,
+// and the status command says the same. With none dropped, neither
+// mentions it.
+func TestHeaderFlagsSheetsDroppedForTheWrongLanguage(t *testing.T) {
+	base := player.Status{State: "playing", Volume: 80}
+	if _, plain := headerLine(base); plain != "Infinite AI Radio  PLAYING   vol 80%   underruns 0" {
+		t.Errorf("header without drops = %q", plain)
+	}
+	if got := statusText(base); strings.Contains(got, "wrong language") || !strings.HasPrefix(got, "state:    playing\n") {
+		t.Errorf("status without drops:\n%s", got)
+	}
+
+	dropped := base
+	dropped.WrongLanguageDrops = 5
+	dropped.Paused = true
+	styled, plain := headerLine(dropped)
+	if want := "Infinite AI Radio  PLAYING  [paused]  [wrong language: 5 dropped]   vol 80%   underruns 0"; plain != want {
+		t.Errorf("header with drops = %q, want %q", plain, want)
+	}
+	if flag := newStyles().warn.Render("[wrong language: 5 dropped]"); !strings.Contains(styled, flag) {
+		t.Errorf("the flag is not drawn like the header's other flags: %q", styled)
+	}
+	if got := statusText(dropped); !strings.HasPrefix(got, "state:    playing  [wrong language: 5 dropped]\n") {
+		t.Errorf("status with drops:\n%s", got)
 	}
 }

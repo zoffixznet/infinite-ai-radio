@@ -85,9 +85,9 @@ type Builder struct {
 	restAfter      time.Time
 	restEarnedIdle bool
 	runCtx         context.Context
-	// wrongLangRun counts the sheets dropped in a row for coming back
-	// in English (see noteWrongLanguage).
-	wrongLangRun int
+	// wrongLang records the sheets dropped for coming back in English
+	// and the wait before the writer is asked again.
+	wrongLang wrongLanguage
 	// choiceNoted records that the writer model's choice has been
 	// reported, so a probe that retries does not report it again.
 	choiceNoted bool
@@ -511,10 +511,16 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 	}
 	b.lyrReady[key] = kept
 	b.mu.Unlock()
+	langs := languagesKey(s, r)
 	wrote := 0
+	// The round asks for each sheet it is missing once. A sheet that
+	// comes back in English is dropped and the round moves on to the
+	// next; it is not asked for again until the next round.
+	need, asked := want-len(kept), 0
 	// Sheets dropped for coming back in English are counted for the
 	// round and reported once at its end, however many there were.
 	dropped := map[string]int{}
+	drops := 0
 	defer func() { b.reportDrops(dropped, wrote) }()
 	for ctx.Err() == nil && b.helperUsable() && (stop == nil || !stop(wrote)) {
 		lang := b.chooseLanguage(s, r)
@@ -524,6 +530,14 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 		hooks := append([]string(nil), b.lyrHooks[hooksKey(key, lang)]...)
 		b.mu.Unlock()
 		if have >= want {
+			break
+		}
+		if asked >= need || (wrote == 0 && drops >= roundGivesUpAfter) {
+			if wrote == 0 && drops > 0 {
+				// Every sheet the round asked for came back in English:
+				// the writer is asked again only after a wait.
+				b.noteRoundDropped(langs, dropped)
+			}
 			break
 		}
 		if inFlight {
@@ -544,13 +558,15 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 			LanguageName: lang.Name,
 			AvoidHooks:   hooks,
 		}
+		asked++
 		out, wrongLanguage, err := b.writeSheet(ctx, gen, req)
 		if wrongLanguage {
-			// The song is not made from this sheet. The round goes on
-			// to the next one; a run of them rests the writer, which
-			// ends the round (see noteWrongLanguage).
+			// The song is not made from this sheet, and not from words
+			// the music engine invents either: it waits for a sheet in
+			// its language. The round goes on to the next one.
 			dropped[req.WriteIn()]++
-			b.noteWrongLanguage(req.WriteIn())
+			drops++
+			b.noteWrongLanguage(langs)
 			continue
 		}
 		if err != nil || out == "" {
@@ -566,7 +582,7 @@ func (b *Builder) StockLyrics(ctx context.Context, s *session.Session, want int,
 			return wrote
 		}
 		b.noteSuccess()
-		b.noteRightLanguage()
+		b.noteAccepted(langs, checksLanguage(req))
 		st := StockedLyrics{Lang: lang, Text: out}
 		// The model is warm from the lyric write: describe the song and
 		// name it in the same breath, both before the sheet counts as
@@ -856,13 +872,14 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 		LanguageName: lang.Name,
 		AvoidHooks:   hooks,
 	}
+	langs := languagesKey(s, r)
 	go func() {
 		out, wrongLanguage, err := b.writeSheet(runCtx, gen, req)
 		if wrongLanguage {
 			b.mu.Lock()
 			delete(b.pending, key)
 			b.mu.Unlock()
-			b.noteWrongLanguage(req.WriteIn())
+			b.noteWrongLanguage(langs)
 			return
 		}
 		// One critical section clears pending AND stores the result, so
@@ -904,7 +921,7 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 			return
 		}
 		b.noteSuccess()
-		b.noteRightLanguage()
+		b.noteAccepted(langs, checksLanguage(req))
 		lines, words := 0, 0
 		for _, l := range strings.Split(out, "\n") {
 			l = strings.TrimSpace(l)
@@ -924,12 +941,93 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 // is dropped.
 const maxLanguageRetries = 2
 
-// maxWrongLanguageRun is how many sheets in a row may be dropped for
-// coming back in English before the writer rests (helperRest). A model
-// that cannot write the language would otherwise spend a whole round
-// failing at it, three calls a song; resting, the songs fall to the
-// music engine, which writes words in the song's language by itself.
-const maxWrongLanguageRun = 3
+// roundGivesUpAfter is how many sheets a wordsmith round drops for
+// coming back in English, before writing a single one, until it stops
+// asking. A model that cannot write the language would otherwise spend
+// a deep batch's whole round failing at it, three calls a song.
+const roundGivesUpAfter = 3
+
+// After a round in which every sheet asked for came back in English,
+// the writer is asked again only after a wait: wrongLanguageWaitFirst
+// the first time, doubling after every such round up to
+// wrongLanguageWaitMax, and gone with the first sheet accepted. The
+// songs the round was for wait meanwhile; only the opener of a fresh
+// context may have the music engine invent its words.
+const (
+	wrongLanguageWaitFirst = time.Minute
+	wrongLanguageWaitMax   = 15 * time.Minute
+)
+
+// wrongLanguage is the builder's record of sheets dropped for coming
+// back in English.
+type wrongLanguage struct {
+	// langs names the languages the session sang in when they were
+	// dropped (see languagesKey). A session that has since moved to
+	// other languages starts over with nothing dropped and no wait.
+	langs string
+	// drops counts the sheets dropped since the last one accepted in a
+	// language other than English.
+	drops int
+	// wait is the current wait between rounds (zero for none) and
+	// until when it ends.
+	wait  time.Duration
+	until time.Time
+}
+
+// languagesKey names the languages a session sings in: the one steered
+// in by hand, or the set it draws from.
+func languagesKey(s *session.Session, r Rendered) string {
+	if r.LanguagePinned {
+		return "pinned:" + r.VocalLanguage
+	}
+	var names []string
+	for _, l := range ParseLanguages(s.SungLanguages) {
+		names = append(names, l.Code+"/"+l.Name)
+	}
+	slices.Sort(names)
+	return strings.Join(names, "|")
+}
+
+// wrongLanguageLocked is the record for the languages langs. A record
+// made while the session sang other languages is over: the session
+// moved on - a steer, a switch - and the count and the wait start
+// again from nothing (b.mu held).
+func (b *Builder) wrongLanguageLocked(langs string) *wrongLanguage {
+	if b.wrongLang.langs != langs {
+		b.wrongLang = wrongLanguage{langs: langs}
+	}
+	return &b.wrongLang
+}
+
+// WrongLanguageDrops is how many lyric sheets for the session have
+// been dropped for coming back in English since the last one accepted
+// in a language other than English. Zero for a session that sings no
+// words; a session that has moved to other languages starts over.
+func (b *Builder) WrongLanguageDrops(s *session.Session) int {
+	if s == nil || !s.Vocal {
+		return 0
+	}
+	langs := languagesKey(s, Render(s))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.wrongLanguageLocked(langs).drops
+}
+
+// WrongLanguageWait is how long the writer is still left alone after a
+// round for the session in which every sheet came back in English;
+// zero when the next round may start now. The songs keep waiting for
+// its words meanwhile (AwaitingLyrics stays true): the wait slows the
+// asking down, it does not hand the words to the music engine. A
+// session that has moved to other languages has no wait.
+func (b *Builder) WrongLanguageWait(s *session.Session) time.Duration {
+	if s == nil || !s.Vocal {
+		return 0
+	}
+	langs := languagesKey(s, Render(s))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return max(time.Until(b.wrongLanguageLocked(langs).until), 0)
+}
 
 // writeSheet asks gen for one lyric sheet. A sheet asked for in a
 // language other than English that comes back in English is asked for
@@ -939,7 +1037,6 @@ const maxWrongLanguageRun = 3
 // generator's own time budget.
 func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req LyricsRequest) (out string, wrongLanguage bool, err error) {
 	check := checksLanguage(req)
-	tag := languageTag(req.Language, req.LanguageName)
 	for attempt := 0; ; attempt++ {
 		callCtx, cancel := context.WithTimeout(ctx, gen.Timeout())
 		out, err = gen.Generate(callCtx, b.ollama, req)
@@ -948,49 +1045,85 @@ func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req Lyric
 		if len(out) > maxLyricsBytes {
 			out = out[:maxLyricsBytes]
 		}
-		if err != nil || out == "" || !check || !readsEnglish(out, tag) {
+		if err != nil || out == "" || !check {
 			return out, false, err
 		}
+		reading := readSheet(out)
+		if !reading.readsAsEnglish() {
+			return out, false, nil
+		}
 		if attempt >= maxLanguageRetries {
+			b.log.Info("lyric sheet dropped: it came back in English", "event", "lyrics_wrong_language",
+				"language", req.WriteIn(), "model", b.ollama.Model(), "attempts", 1+maxLanguageRetries,
+				"english_confidence", reading.Confidence, "english_lines", reading.lineShare())
 			return "", true, nil
 		}
 		b.log.Info("lyric sheet came back in English; asking again", "event", "lyrics_wrong_language_retry",
-			"language", req.WriteIn(), "model", b.ollama.Model(), "attempt", attempt+2)
+			"language", req.WriteIn(), "model", b.ollama.Model(), "attempt", attempt+2,
+			"english_confidence", reading.Confidence, "english_lines", reading.lineShare())
 		req.Strict = true
 	}
 }
 
-// noteWrongLanguage records a sheet dropped for coming back in English
-// and rests the writer after maxWrongLanguageRun in a row. The rest
-// outlasts the card being handed back: the card has nothing to do with
-// a model that cannot write the language.
-func (b *Builder) noteWrongLanguage(lang string) {
-	model := b.ollama.Model()
-	b.log.Info("lyric sheet dropped: it came back in English", "event", "lyrics_wrong_language",
-		"language", lang, "model", model, "attempts", 1+maxLanguageRetries)
+// noteWrongLanguage counts a sheet dropped for coming back in English
+// while the session sang the languages langs. The writer stays the
+// writer: nothing rests it, and no song falls to words the music
+// engine invents.
+func (b *Builder) noteWrongLanguage(langs string) {
 	b.mu.Lock()
-	b.wrongLangRun++
-	rest := b.wrongLangRun >= maxWrongLanguageRun
-	if rest {
-		b.wrongLangRun = 0
-		b.failures = 0
-		b.restAfter = time.Now().Add(helperRest)
-		b.restEarnedIdle = true
-	}
+	b.wrongLanguageLocked(langs).drops++
 	b.mu.Unlock()
-	if rest {
-		b.log.Warn("the lyric writer keeps answering in English; resting it", "event", "lyrics_wrong_language_rest",
-			"language", lang, "model", model, "in_a_row", maxWrongLanguageRun, "minutes", helperRest.Minutes())
-		b.notice(fmt.Sprintf("the lyric writer (%s) keeps writing English instead of %s; "+
-			"for the next few minutes the music engine writes the words itself", model, lang))
+}
+
+// noteAccepted records a sheet accepted while the session sang the
+// languages langs: any wait between rounds is over, and a sheet that
+// was checked for English - written in another language - ends the
+// count of drops.
+func (b *Builder) noteAccepted(langs string, checked bool) {
+	b.mu.Lock()
+	w := b.wrongLanguageLocked(langs)
+	if checked {
+		w.drops = 0
+	}
+	waited := w.wait
+	w.wait, w.until = 0, time.Time{}
+	b.mu.Unlock()
+	if waited > 0 {
+		b.log.Info("the lyric writer answered in the song's language again; rounds no longer wait",
+			"event", "lyrics_wrong_language_backoff", "minutes", 0.0, "model", b.ollama.Model())
 	}
 }
 
-// noteRightLanguage ends a run of dropped sheets.
-func (b *Builder) noteRightLanguage() {
+// noteRoundDropped starts or doubles the wait before the next round
+// after one in which every sheet came back in English (dropped counts
+// them per language), and says so once per change of the wait: in the
+// log every time, and where the listener looks when the waiting
+// begins.
+func (b *Builder) noteRoundDropped(langs string, dropped map[string]int) {
 	b.mu.Lock()
-	b.wrongLangRun = 0
+	w := b.wrongLanguageLocked(langs)
+	was := w.wait
+	w.wait = min(max(2*w.wait, wrongLanguageWaitFirst), wrongLanguageWaitMax)
+	w.until = time.Now().Add(w.wait)
+	wait, total := w.wait, w.drops
 	b.mu.Unlock()
+	if wait == was {
+		return
+	}
+	names := make([]string, 0, len(dropped))
+	for lang := range dropped {
+		names = append(names, lang)
+	}
+	slices.Sort(names)
+	lang := strings.Join(names, ", ")
+	model := b.ollama.Model()
+	b.log.Warn("every lyric sheet of the round came back in English; the songs wait for the writer, asked again after a pause",
+		"event", "lyrics_wrong_language_backoff", "minutes", wait.Minutes(), "dropped", total,
+		"language", lang, "model", model)
+	if was == 0 {
+		b.notice(fmt.Sprintf("the lyric writer (%s) keeps writing English instead of %s; "+
+			"those sheets are dropped and never sung", model, lang))
+	}
 }
 
 // reportDrops says once, at the end of a wordsmith round, how many of
