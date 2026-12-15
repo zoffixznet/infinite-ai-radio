@@ -1,6 +1,7 @@
 package prosody
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -141,6 +142,71 @@ func TestFindRhymes(t *testing.T) {
 	}
 	if got := FindRhymes("mandu", nil); len(got.Candidates(5)) != 0 {
 		t.Errorf("unknown seed produced candidates: %v", got)
+	}
+}
+
+// The frequency list was counted on the web: a fifth of it is names,
+// places and abbreviations. None of them may be offered as the word a
+// line ends on.
+func TestRhymeCandidatesAreOrdinaryWords(t *testing.T) {
+	for _, w := range []string{"aaa", "aba", "abc", "acm", "ae", "ai", "allentown", "andre", "ama", "the", "they", "lbs"} {
+		if RhymeWord(w) {
+			t.Errorf("RhymeWord(%q) = true", w)
+		}
+	}
+	for _, w := range []string{"day", "stay", "town", "down", "stone", "go", "me"} {
+		if !RhymeWord(w) {
+			t.Errorf("RhymeWord(%q) = false", w)
+		}
+	}
+	for _, seed := range []string{"day", "way", "town", "again", "wall", "home", "light", "sky", "hand"} {
+		cands := FindRhymes(seed, nil).Candidates(6)
+		if len(cands) < 4 {
+			t.Errorf("%s: too few candidates: %v", seed, cands)
+		}
+		for _, w := range cands {
+			if !RhymeWord(w) {
+				t.Errorf("%s: candidate %q is not an ordinary word", seed, w)
+			}
+		}
+	}
+}
+
+// The words everybody knows come first, and words longer than the seed
+// last: the first rhymes for "day" are not the alphabet's first.
+func TestRhymeCandidatesMostFrequentFirst(t *testing.T) {
+	first := FindRhymes("day", nil).Candidates(6)
+	for _, want := range []string{"way", "say", "stay"} {
+		if !slices.Contains(first, want) {
+			t.Errorf("day: %q missing from the first candidates %v", want, first)
+		}
+	}
+	for _, w := range FindRhymes("home", nil).Candidates(6) {
+		if n, _ := Syllables(w); n > 1 {
+			t.Errorf("home: %q offered ahead of the one-syllable rhymes", w)
+		}
+	}
+	// A two-syllable word that rhymes still follows the short ones.
+	perfect := FindRhymes("day", nil).Perfect
+	if at := slices.Index(perfect, "today"); at < 0 || at < slices.Index(perfect, "bay") {
+		t.Errorf("today should follow the one-syllable rhymes: %v", perfect)
+	}
+}
+
+// A family rhyme swaps the final consonant and keeps the rest of the
+// rime; a word that only shares the vowel is no candidate at all.
+func TestRhymeFamilyAndNoFiller(t *testing.T) {
+	family := FindRhymes("hand", nil).Family
+	if slices.Contains(family, "last") || slices.Contains(family, "act") {
+		t.Errorf("hand: family rhymes hold words with another coda: %v", family)
+	}
+	if !slices.Contains(FindRhymes("chain", nil).Family, "name") {
+		t.Errorf("chain: name is a family rhyme")
+	}
+	// "window" has no rhyme among common words; the words that merely
+	// share its vowel are not handed out in their place.
+	if got := FindRhymes("window", nil).Candidates(6); len(got) != 0 {
+		t.Errorf("window: candidates from the vowel alone: %v", got)
 	}
 }
 

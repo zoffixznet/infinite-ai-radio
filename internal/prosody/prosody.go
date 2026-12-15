@@ -17,6 +17,9 @@ var cmudictRaw string
 //go:embed data/commonwords.txt
 var commonRaw string
 
+//go:embed data/norhyme.txt
+var noRhymeRaw string
+
 // vocables are singable non-words lyric writers legitimately use.
 var vocables = map[string]bool{
 	"oh": true, "ooh": true, "oooh": true, "ah": true, "aah": true,
@@ -29,6 +32,13 @@ var (
 	once   sync.Once
 	prons  map[string]string // word -> space-joined ARPABET phones
 	common map[string]bool   // top-frequency words
+	// rank is each common word's place in the frequency list, the most
+	// frequent first.
+	rank map[string]int
+	// noRhyme holds the common words a rhyme menu never offers: the
+	// frequency list comes from the web, and a fifth of it is names,
+	// places, abbreviations and web vocabulary.
+	noRhyme map[string]bool
 )
 
 func load() {
@@ -40,9 +50,17 @@ func load() {
 			}
 		}
 		common = make(map[string]bool, 21000)
-		for _, w := range strings.Split(commonRaw, "\n") {
+		rank = make(map[string]int, 21000)
+		for i, w := range strings.Split(commonRaw, "\n") {
 			if w != "" {
 				common[w] = true
+				rank[w] = i
+			}
+		}
+		noRhyme = make(map[string]bool, 4500)
+		for _, w := range strings.Split(noRhymeRaw, "\n") {
+			if w != "" {
+				noRhyme[w] = true
 			}
 		}
 	})

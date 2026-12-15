@@ -36,3 +36,22 @@ commonwords.txt is the top of the English word-frequency list from
 Peter Norvig's "Natural Language Corpus Data" (norvig.com/ngrams),
 derived from the Google Web Trillion Word Corpus, filtered to
 dictionary words; published for free use.
+
+norhyme.txt lists the entries of commonwords.txt that are never offered
+as the word a lyric line ends on. Most are there because they are not
+ordinary lowercase English words (names, places, abbreviations), which
+was found by comparing commonwords.txt against the SCOWL word lists
+(wordlist.sourceforge.net) as packaged by Debian (wamerican, wbritish);
+the rest come from a short hand-made list. scripts/norhyme.py derives
+the file. SCOWL's license:
+
+  Copyright 2000-2011 by Kevin Atkinson
+
+  Permission to use, copy, modify, distribute and sell these word
+  lists, the associated scripts, the output created from the scripts,
+  and its documentation for any purpose is hereby granted without fee,
+  provided that the above copyright notice appears in all copies and
+  that both that copyright notice and this permission notice appear in
+  supporting documentation. Kevin Atkinson makes no representations
+  about the suitability of this array for any purpose. It is provided
+  "as is" without express or implied warranty.
