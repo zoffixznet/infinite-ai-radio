@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,22 @@ type fakeOllama struct {
 	// repeats). maxFills, when set, fails every fill beyond it.
 	replies  []string
 	maxFills int32
+	// premises and situations, when set, answer the calls that write
+	// song premises and their starting points; premiseCalls counts the
+	// former and premiseAsks keeps what each was asked. Left unset the
+	// fake writes no premises, and those calls are not fills: the
+	// songs take their subject from the theme itself.
+	premises     func(n int) string
+	situations   string
+	premiseCalls atomic.Int32
+	premiseMu    sync.Mutex
+	premiseAsks  []string
+}
+
+// isPremiseCall tells the calls that write song premises (and the
+// situations they start from) from the ones that write a song.
+func isPremiseCall(system string) (premises, situations bool) {
+	return system == premiseSystem, system == premiseSeedSystem
 }
 
 func (f *fakeOllama) server(t *testing.T) *httptest.Server {
@@ -64,6 +81,29 @@ func (f *fakeOllama) server(t *testing.T) *httptest.Server {
 				"message": map[string]string{"role": "assistant", "content": "OK"},
 			})
 			return
+		}
+		if len(req.Messages) > 1 {
+			premises, situations := isPremiseCall(req.Messages[0].Content)
+			if premises || situations {
+				reply := `{"situations":[]}`
+				if situations && f.situations != "" {
+					reply = f.situations
+				}
+				if premises {
+					reply = `{"premises":[]}`
+					n := int(f.premiseCalls.Add(1))
+					f.premiseMu.Lock()
+					f.premiseAsks = append(f.premiseAsks, req.Messages[1].Content)
+					f.premiseMu.Unlock()
+					if f.premises != nil {
+						reply = f.premises(n)
+					}
+				}
+				json.NewEncoder(w).Encode(map[string]any{
+					"message": map[string]string{"role": "assistant", "content": reply},
+				})
+				return
+			}
 		}
 		f.fills.Add(1)
 		if len(req.Format) > 0 {

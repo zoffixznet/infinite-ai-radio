@@ -33,6 +33,9 @@ type Song struct {
 	Subtitle string `json:"subtitle,omitempty"`
 	Prompt   string `json:"prompt,omitempty"`
 	Lyrics   string `json:"lyrics,omitempty"`
+	// Premise is the subject the words were written from: the scene
+	// the lyric writer was given for this song.
+	Premise string `json:"premise,omitempty"`
 	// Language is the tag the vocals were sung in.
 	Language string    `json:"language,omitempty"`
 	Seconds  float64   `json:"seconds,omitempty"`

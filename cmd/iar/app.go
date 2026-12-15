@@ -132,6 +132,9 @@ func (a *app) buildBuilder(ctx context.Context, noLLM bool) *prompting.Builder {
 		}
 	}
 	b.SetLanguages(a.cfg.VocalLanguages)
+	// Each theme's song premises are kept beside the songbook, so a
+	// restart finds them where it left them.
+	b.SetPremiseFile(filepath.Join(a.paths.DataDir, "premises.json"))
 	b.ProbeAsync(ctx)
 	return b
 }

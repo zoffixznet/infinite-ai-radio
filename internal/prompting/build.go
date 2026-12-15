@@ -95,6 +95,9 @@ type Builder struct {
 	// notices raised before it is installed wait in pendingNotices.
 	notify         func(string)
 	pendingNotices []string
+	// premises holds each theme's song premises: the subject every
+	// sheet is written from (see premise.go).
+	premises *premiseStore
 }
 
 // maxOllamaFailures is how many consecutive failed helper calls rest the
@@ -145,6 +148,7 @@ func NewBuilder(ollama *Ollama, log *slog.Logger) *Builder {
 		lyrLastUses: map[string]int{},
 		lyrHooks:    map[string][]string{},
 		runCtx:      context.Background(),
+		premises:    newPremiseStore(log),
 	}
 }
 
@@ -301,6 +305,7 @@ func (b *Builder) BuildSpec(ctx context.Context, s *session.Session, seconds int
 		spec.VocalLanguage = st.Lang.Code
 		spec.VocalLanguageName = st.Lang.Name
 		spec.Title, spec.Subtitle = st.Title, st.Subtitle
+		spec.Premise = st.Premise
 		if st.Caption != "" {
 			spec.Prompt = st.Caption
 		}
@@ -546,6 +551,10 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 	dropped := map[string]int{}
 	drops, inARow := 0, 0
 	defer func() { b.reportDrops(dropped, wrote) }()
+	// Every sheet is written from a premise of its own, so the pool is
+	// topped up first: one unused premise per sheet the round is short.
+	src := b.premiseSource(s, r)
+	b.stockPremises(ctx, src, need, func() bool { return stop != nil && stop(wrote) })
 	for ctx.Err() == nil && b.helperUsable() && (stop == nil || !stop(wrote)) {
 		lang := b.chooseLanguage(s, r)
 		b.mu.Lock()
@@ -581,15 +590,23 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 			}
 			continue
 		}
+		premise := b.takePremise(src)
 		req := LyricsRequest{
 			Style:        r.Caption,
 			Theme:        s.LyricsTheme,
+			Premise:      premise.Text,
+			PremiseLine:  premise.Summary,
 			Language:     lang.Code,
 			LanguageName: lang.Name,
 			AvoidHooks:   hooks,
 		}
 		asked++
 		out, wrongLanguage, err := b.writeSheet(ctx, gen, req)
+		if wrongLanguage || err != nil || out == "" {
+			// The sheet was not written: its premise goes back to be
+			// the next one's.
+			b.returnPremise(src, premise)
+		}
 		if wrongLanguage {
 			// The song is not made from this sheet, and not from words
 			// the music engine invents either: it waits for a sheet in
@@ -615,7 +632,7 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 		b.noteSuccess()
 		b.noteAccepted(langs, checksLanguage(req))
 		inARow = 0
-		st := StockedLyrics{Lang: lang, Text: out}
+		st := StockedLyrics{Lang: lang, Text: out, Premise: premise.Text}
 		// The model is warm from the lyric write: describe the song and
 		// name it in the same breath, both before the sheet counts as
 		// written. The name has to exist now - this is the only window
@@ -699,6 +716,10 @@ type StockedLyrics struct {
 	// to be renamed under one who is already hearing it.
 	Title    string
 	Subtitle string
+	// Premise is the subject the words were written from (see
+	// premise.go). It travels with the sheet into the songbook, so a
+	// song's subject can be traced afterwards.
+	Premise string
 	// Caption is a rich one-line description of this specific song,
 	// written by the helper from the style and the song's own words.
 	// The music generator is conditioned on the caption text, so a
@@ -897,16 +918,27 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 	b.mu.Lock()
 	hooks := append([]string(nil), b.lyrHooks[hooksKey(key, lang)]...)
 	b.mu.Unlock()
-	req := LyricsRequest{
-		Style:        r.Caption,
-		Theme:        s.LyricsTheme,
-		Language:     lang.Code,
-		LanguageName: lang.Name,
-		AvoidHooks:   hooks,
-	}
+	src := b.premiseSource(s, r)
+	theme := s.LyricsTheme
 	langs := languagesKey(s, r)
 	go func() {
+		// The song's subject first: a premise from the pool, topped up
+		// here when it has run dry.
+		b.stockPremises(runCtx, src, 1, nil)
+		premise := b.takePremise(src)
+		req := LyricsRequest{
+			Style:        r.Caption,
+			Theme:        theme,
+			Premise:      premise.Text,
+			PremiseLine:  premise.Summary,
+			Language:     lang.Code,
+			LanguageName: lang.Name,
+			AvoidHooks:   hooks,
+		}
 		out, wrongLanguage, err := b.writeSheet(runCtx, gen, req)
+		if wrongLanguage || err != nil || out == "" {
+			b.returnPremise(src, premise)
+		}
 		if wrongLanguage {
 			b.mu.Lock()
 			delete(b.pending, key)
@@ -940,7 +972,8 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 				b.lyrLastUses = map[string]int{}
 				b.lyrHooks = map[string][]string{}
 			}
-			st := StockedLyrics{Lang: lang, Text: out, Caption: caption, Title: title, Subtitle: subtitle}
+			st := StockedLyrics{Lang: lang, Text: out, Caption: caption, Title: title, Subtitle: subtitle,
+				Premise: premise.Text}
 			b.lyrReady[key] = append(b.lyrReady[key], st)
 			b.recordHookLocked(key, st)
 		}

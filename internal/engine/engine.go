@@ -50,6 +50,10 @@ type Spec struct {
 	// pieces, which take a deterministic name from the prompt instead.
 	Title    string
 	Subtitle string
+	// Premise is the subject the song's words were written from, kept
+	// with the song so what it is about can be traced afterwards. The
+	// engine itself never sees it.
+	Premise string
 	// NegativePrompt lists what the music must avoid; it drives the
 	// engine's planner-side negative conditioning.
 	NegativePrompt string

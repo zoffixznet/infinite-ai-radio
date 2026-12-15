@@ -992,6 +992,52 @@ func TestInstrumentalCycleRendersInsteadOfWakingForNothing(t *testing.T) {
 	}
 }
 
+// A song's record in the book says what its words were written about:
+// the subject the lyric writer was given travels with the sheet through
+// the plan and the render, so it can be traced long afterwards.
+func TestARenderedSongIsRecordedWithItsPremise(t *testing.T) {
+	srv := fakeWordsmith(t, 0)
+	builder := prompting.NewBuilder(prompting.NewOllama(srv.URL, "", 0), testLogger())
+	builder.ProbeAsync(context.Background())
+	if !builder.AwaitHelper(context.Background(), 5*time.Second) {
+		t.Fatal("the helper never became usable")
+	}
+	sess := session.New()
+	sess.Vocal = true
+	sess.BasePrompt = "nu-metal, aggressive"
+	sess.LyricsGenerator = "smoothbrain"
+	// This helper writes no premises, so the songs take the theme's
+	// facets in turn.
+	sess.LyricsTheme = "inner fire, defiance"
+	eng := &pausableMock{}
+	o := heldOrchestrator(t, eng, builder, sess)
+	o.mu.Lock()
+	o.queue = append(o.queue, &engine.Track{
+		Samples: make([]int16, 200*audio.SampleRate*audio.Channels),
+	})
+	o.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	failures, oomStreak := 0, 0
+	o.runCycle(ctx, &failures, &oomStreak)
+
+	o.mu.Lock()
+	epoch := o.epoch
+	o.mu.Unlock()
+	made := o.Buffer.List(epoch)
+	if len(made) == 0 {
+		t.Fatal("the cycle rendered nothing")
+	}
+	facets := map[string]bool{"inner fire": true, "defiance": true}
+	for _, m := range made {
+		s, ok := o.Songbook.ByID(m.ID)
+		if !ok || s.Lyrics == "" || !facets[s.Premise] {
+			t.Fatalf("the songbook has premise %q, lyrics %q (ok=%v) for a written song", s.Premise, s.Lyrics, ok)
+		}
+	}
+}
+
 // sleepingMock is an engine whose daemon is down, the way the real one
 // reports it between cycles and while the writer has the card.
 type sleepingMock struct{ phasedMock }

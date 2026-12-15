@@ -646,8 +646,9 @@ func (o *Orchestrator) runCycle(ctx context.Context, failures, oomStreak *int) {
 		// under this name and these words.
 		if err := o.Songbook.Record(songbook.Song{
 			ID: track.ID, Hash: hash, Title: track.Title, Subtitle: track.Subtitle,
-			Prompt: track.Prompt, Lyrics: track.Lyrics, Language: track.Spec.VocalLanguage,
-			Seconds: track.Duration().Seconds(), Created: time.Now(),
+			Prompt: track.Prompt, Lyrics: track.Lyrics, Premise: track.Spec.Premise,
+			Language: track.Spec.VocalLanguage,
+			Seconds:  track.Duration().Seconds(), Created: time.Now(),
 		}); err != nil {
 			o.log.Warn("song not recorded in the songbook", "event", "songbook_write_failed", "error", err.Error())
 		}

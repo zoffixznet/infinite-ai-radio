@@ -34,6 +34,15 @@ type LyricsRequest struct {
 	// Theme is what the song should be about; empty means "match the
 	// mood of the music".
 	Theme string
+	// Premise is this song's own subject: one concrete scene that
+	// carries the theme's feeling without naming it (see premise.go),
+	// or one facet of the theme when no premise could be made. It is
+	// always in English, whatever language the song is sung in. Empty
+	// means the song is about the Theme itself.
+	Premise string
+	// PremiseLine is the premise in one line (who, where, what
+	// happens); empty when the premise is short enough to be its own.
+	PremiseLine string
 	// Language is the engine's language tag for sung vocals; empty
 	// means the engine was given no tag.
 	Language string

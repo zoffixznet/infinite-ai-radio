@@ -159,3 +159,38 @@ func itoa(i int) string {
 	}
 	return string(d)
 }
+
+// A song's record says what its words were written about, so its
+// subject can be traced long after; a song that had no premise - an
+// instrumental, or words the music engine invented - carries none.
+func TestASongKeepsItsPremise(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "songbook.jsonl")
+	b := Open(path, nil)
+	with := song("t-1", "aaa")
+	with.Premise = "A ferry pilot holds the last crossing for a late nurse."
+	if err := b.Record(with); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Record(song("t-2", "bbb")); err != nil {
+		t.Fatal(err)
+	}
+	// A rename rewrites the record; the premise stays with it.
+	b.Retitle("t-1", "Last Crossing")
+
+	again := Open(path, nil)
+	if s, ok := again.ByID("t-1"); !ok || s.Premise != with.Premise || s.Title != "Last Crossing" {
+		t.Fatalf("t-1 after reopening = %+v (ok=%v)", s, ok)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.Contains(line, `"id":"t-2"`) && strings.Contains(line, `"premise"`) {
+			t.Fatalf("a song without a premise was written with one: %s", line)
+		}
+		if strings.Contains(line, `"id":"t-1"`) && !strings.Contains(line, `"premise":"A ferry pilot`) {
+			t.Fatalf("the premise is not in the record: %s", line)
+		}
+	}
+}
