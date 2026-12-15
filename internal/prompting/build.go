@@ -576,7 +576,7 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 			over = inARow >= roundGivesUpAfter
 		}
 		if over {
-			if wrote == 0 && drops > 0 {
+			if wrote == 0 && len(dropped) > 0 {
 				// Every sheet the round asked for came back in English:
 				// the writer is asked again only after a wait.
 				b.noteRoundDropped(langs, dropped)
@@ -606,13 +606,24 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 			AvoidWords:   b.wornWords(lang),
 		}
 		asked++
-		out, wrongLanguage, err := b.writeSheet(ctx, gen, req)
-		if wrongLanguage || err != nil || out == "" {
+		out, drop, err := b.writeSheet(ctx, gen, req)
+		if drop != sheetKept || err != nil || out == "" {
 			// The sheet was not written: its premise goes back to be
 			// the next one's.
 			b.returnPremise(src, premise)
 		}
-		if wrongLanguage {
+		if drop == sheetRepeats {
+			// The sheet was one line over and over, twice running. No
+			// song is made from it and the round goes on to the next
+			// one. It counts against the writer like any failed write,
+			// so a model that does nothing else is rested and not asked
+			// round after round.
+			b.noteFailure(fmt.Errorf("%s wrote one line over and over", gen.Name()))
+			drops++
+			inARow++
+			continue
+		}
+		if drop == sheetWrongLanguage {
 			// The song is not made from this sheet, and not from words
 			// the music engine invents either: it waits for a sheet in
 			// its language. The round goes on to the next one.
@@ -942,15 +953,19 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 			AvoidHooks:   hooks,
 			AvoidWords:   b.wornWords(lang),
 		}
-		out, wrongLanguage, err := b.writeSheet(runCtx, gen, req)
-		if wrongLanguage || err != nil || out == "" {
+		out, drop, err := b.writeSheet(runCtx, gen, req)
+		if drop != sheetKept || err != nil || out == "" {
 			b.returnPremise(src, premise)
 		}
-		if wrongLanguage {
+		if drop != sheetKept {
 			b.mu.Lock()
 			delete(b.pending, key)
 			b.mu.Unlock()
-			b.noteWrongLanguage(langs)
+			if drop == sheetWrongLanguage {
+				b.noteWrongLanguage(langs)
+			} else {
+				b.noteFailure(fmt.Errorf("%s wrote one line over and over", gen.Name()))
+			}
 			return
 		}
 		// One critical section clears pending AND stores the result, so
@@ -1103,15 +1118,36 @@ func (b *Builder) WrongLanguageWait(s *session.Session) time.Duration {
 	return max(time.Until(b.wrongLanguageLocked(langs).until), 0)
 }
 
-// writeSheet asks gen for one lyric sheet. A sheet asked for in a
-// language other than English that comes back in English is asked for
-// again, at most maxLanguageRetries times, with the language restated
-// and English lines forbidden; one still in English is dropped:
-// wrongLanguage is true and out is empty. Each call gets the
-// generator's own time budget.
-func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req LyricsRequest) (out string, wrongLanguage bool, err error) {
+// sheetDrop says why writeSheet returned no sheet.
+type sheetDrop int
+
+const (
+	// sheetKept: the sheet was written, or the call failed (see err).
+	sheetKept sheetDrop = iota
+	// sheetWrongLanguage: every answer came back in English.
+	sheetWrongLanguage
+	// sheetRepeats: every answer was one line repeated and little else.
+	sheetRepeats
+)
+
+// writeSheet asks gen for one lyric sheet. Two things are checked on
+// what comes back, whatever the generator and the language.
+//
+// Runaway repeats are trimmed (see trimRepeats). A sheet that was
+// mostly the repeats - degenerate - is asked for once more, and one
+// that is degenerate again is dropped.
+//
+// A sheet asked for in a language other than English that comes back
+// in English is asked for again, at most maxLanguageRetries times,
+// with the language restated and English lines forbidden; one still in
+// English is dropped.
+//
+// A dropped sheet comes back as an empty out and the reason in drop.
+// Each call gets the generator's own time budget.
+func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req LyricsRequest) (out string, drop sheetDrop, err error) {
 	check := checksLanguage(req)
-	for attempt := 0; ; attempt++ {
+	languageAsks, repeatAsks := 0, 0
+	for {
 		callCtx, cancel := context.WithTimeout(ctx, gen.Timeout())
 		out, err = gen.Generate(callCtx, b.ollama, req)
 		cancel()
@@ -1119,21 +1155,43 @@ func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req Lyric
 		if len(out) > maxLyricsBytes {
 			out = out[:maxLyricsBytes]
 		}
-		if err != nil || out == "" || !check {
-			return out, false, err
+		if err != nil || out == "" {
+			return out, sheetKept, err
+		}
+		if trim := trimRepeats(out); trim.trimmed() {
+			attrs := []any{"generator", gen.Name(), "language", req.WriteIn(), "model", b.ollama.Model(),
+				"words_cut", trim.WordsCut, "lines_cut", trim.LinesCut, "longest_run", trim.LongestRun}
+			if trim.degenerate() {
+				if repeatAsks >= maxRepeatRetries {
+					b.log.Info("lyric sheet dropped: it was one line over and over",
+						append([]any{"event", "lyrics_repeats_dropped", "attempts", 1 + maxRepeatRetries}, attrs...)...)
+					return "", sheetRepeats, nil
+				}
+				repeatAsks++
+				b.log.Info("lyric sheet was one line over and over; asking again",
+					append([]any{"event", "lyrics_repeats_retry"}, attrs...)...)
+				continue
+			}
+			b.log.Info("runaway repeats trimmed from a lyric sheet",
+				append([]any{"event", "lyrics_repeats_trimmed"}, attrs...)...)
+			out = trim.Text
+		}
+		if !check {
+			return out, sheetKept, nil
 		}
 		reading := readSheet(out)
 		if !reading.readsAsEnglish() {
-			return out, false, nil
+			return out, sheetKept, nil
 		}
-		if attempt >= maxLanguageRetries {
+		if languageAsks >= maxLanguageRetries {
 			b.log.Info("lyric sheet dropped: it came back in English", "event", "lyrics_wrong_language",
 				"language", req.WriteIn(), "model", b.ollama.Model(), "attempts", 1+maxLanguageRetries,
 				"english_confidence", reading.Confidence, "english_lines", reading.lineShare())
-			return "", true, nil
+			return "", sheetWrongLanguage, nil
 		}
+		languageAsks++
 		b.log.Info("lyric sheet came back in English; asking again", "event", "lyrics_wrong_language_retry",
-			"language", req.WriteIn(), "model", b.ollama.Model(), "attempt", attempt+2,
+			"language", req.WriteIn(), "model", b.ollama.Model(), "attempt", languageAsks+1,
 			"english_confidence", reading.Confidence, "english_lines", reading.lineShare())
 		req.Strict = true
 	}
