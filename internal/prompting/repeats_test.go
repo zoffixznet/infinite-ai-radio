@@ -197,3 +197,86 @@ func TestASheetDegenerateTwiceIsDropped(t *testing.T) {
 		t.Fatalf("a looping sheet was counted as an English one: %d drops", n)
 	}
 }
+
+// A script written without spaces makes a whole line one "word". A
+// loop inside it is found among its characters, a hook sung three
+// times is left alone, and the sheet's length is counted in characters
+// so an ordinary one is not taken for too short to be a song.
+func TestRunawayRepeatsInScriptsWithoutSpaces(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{strings.Repeat("ら", 150), "ららら"},
+		{"愛してる愛してる愛してる愛してる愛してる", "愛してる愛してる愛してる"},
+		{"รักรักรักรักรักเธอ", "รักรักรักเธอ"},
+		{"不要回头，不要回头，不要回头，不要回头，不要回头！", "不要回头，不要回头，不要回头！"},
+		// Three in a row is a hook, and a doubled word is a word.
+		{"ラララ 夜の街で", "ラララ 夜の街で"},
+		{"さくらさくら 春の空", "さくらさくら 春の空"},
+		{"我走在雨夜的街", "我走在雨夜的街"},
+		// Words that differ only in their vowel signs are different
+		// words, in a script with spaces as much as in one without.
+		{"कि का की कु के को", "कि का की कु के को"},
+		{"กากิกุเกโก", "กากิกุเกโก"},
+		{"ना ना ना ना ना ना", "ना ना ना"},
+	} {
+		got, _, _ := trimPhraseRuns(strings.Fields(tc.line))
+		if strings.Join(got, " ") != tc.want {
+			t.Errorf("%q trimmed to %q, want %q", tc.line, strings.Join(got, " "), tc.want)
+		}
+	}
+
+	// One syllable 150 times in a line of a Japanese sheet.
+	japanese := "[Verse 1]\n夜の街を歩いている\n君の声が聞こえる\n\n[Chorus]\n" + strings.Repeat("ら", 150) +
+		"\n光の中へ走り出す\n\n[Verse 2]\n朝が来るまで歌う\n風が頬をなでる"
+	trim := trimRepeats(japanese)
+	if trim.WordsCut != 147 || trim.LongestRun != 150 || trim.degenerate() ||
+		!strings.Contains(trim.Text, "[Chorus]\nららら\n光の中へ走り出す") {
+		t.Fatalf("Japanese loop: cut %d, longest run %d, degenerate %v:\n%s",
+			trim.WordsCut, trim.LongestRun, trim.degenerate(), trim.Text)
+	}
+
+	// Ten lines of Chinese whose hook comes five times running lose one
+	// line, and what is left is a song.
+	hook := "不要回头\n"
+	chinese := "[Verse 1]\n我走在雨夜的街\n心里还有一盏灯\n\n[Chorus]\n" + strings.Repeat(hook, 5) +
+		"\n[Verse 2]\n风吹过旧的窗\n明天还会再来\n星星落在屋顶"
+	trim = trimRepeats(chinese)
+	if trim.LinesCut != 1 || trim.sungAfter != 9 || trim.wordsAfter < minSongWords || trim.degenerate() {
+		t.Fatalf("Chinese sheet: lines cut %d, sung lines %d, words %d, degenerate %v",
+			trim.LinesCut, trim.sungAfter, trim.wordsAfter, trim.degenerate())
+	}
+	if strings.Count(trim.Text, "不要回头") != maxLineRepeats {
+		t.Fatalf("the hook is sung %d times after the trim:\n%s", strings.Count(trim.Text, "不要回头"), trim.Text)
+	}
+	// A sheet that was the loop and little else is still degenerate.
+	if trim := trimRepeats("[Chorus]\n" + strings.Repeat(hook, 12)); !trim.degenerate() {
+		t.Fatalf("a Chinese sheet of one line twelve times is not degenerate: %+v", trim)
+	}
+}
+
+// The loop inside an unspaced line is cut out of the song that is
+// sung, and the sheet is asked for once.
+func TestAJapaneseSheetIsTrimmed(t *testing.T) {
+	sheet := "[Verse 1]\n夜の街を歩いている\n君の声が聞こえる\n\n[Chorus]\n" + strings.Repeat("ら", 150) +
+		"\n光の中へ走り出す\n\n[Verse 2]\n朝が来るまで歌う\n風が頬をなでる"
+	f := &langFake{sheets: []string{sheet}, names: []string{`{"title":"夜の街","subtitle":"rock"}`}}
+	logs := &logSink{}
+	b := langBuilder(t, f, logs)
+	b.SetLanguages([]string{"Japanese"})
+	s := wordsmithSession()
+	s.SungLanguages = []string{"Japanese"}
+
+	if wrote := b.StockLyricsRound(context.Background(), s, 1, nil); wrote != 1 {
+		t.Fatalf("wrote %d sheets", wrote)
+	}
+	spec := b.BuildSpec(context.Background(), s, 150)
+	if !strings.Contains(spec.Lyrics, "\nららら\n") || strings.Contains(spec.Lyrics, "らららら") {
+		t.Fatalf("the song is made from untrimmed words:\n%s", spec.Lyrics)
+	}
+	trimmed := logs.events("lyrics_repeats_trimmed")
+	if len(trimmed) != 1 || trimmed[0]["words_cut"] != float64(147) || trimmed[0]["longest_run"] != float64(150) {
+		t.Fatalf("lyrics_repeats_trimmed = %v", trimmed)
+	}
+	if n := f.lyric.Load(); n != 1 {
+		t.Fatalf("a trimmed sheet was asked for %d times", n)
+	}
+}

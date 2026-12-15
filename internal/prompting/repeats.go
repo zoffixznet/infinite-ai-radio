@@ -19,6 +19,9 @@ const (
 	// within a line; maxPhraseWords is the longest phrase looked for.
 	maxPhraseRepeats = 3
 	maxPhraseWords   = 4
+	// maxPhraseRunes is the longest phrase looked for, in characters,
+	// inside a word of a script written without spaces.
+	maxPhraseRunes = 8
 	// maxLineRepeats is how many identical lines may follow each other.
 	maxLineRepeats = 4
 	// A trimmed sheet with fewer sung lines or words than these is no
@@ -49,6 +52,38 @@ type repeatTrim struct {
 	wordsAfter int
 }
 
+// unspacedScripts are the scripts written without spaces between
+// words. A line of one is a single "word" however long it is, so a
+// loop inside it is looked for among its characters, and its length is
+// counted in them.
+var unspacedScripts = []*unicode.RangeTable{
+	unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar,
+}
+
+// unspacedRunes counts a word's characters in scripts written without
+// spaces.
+func unspacedRunes(word string) int {
+	n := 0
+	for _, r := range word {
+		if unicode.In(r, unspacedScripts...) {
+			n++
+		}
+	}
+	return n
+}
+
+// songWordCount counts the words of a line for judging whether a sheet is
+// long enough to be a song. A word in a script written without spaces
+// is a phrase or a whole line: it counts as a word for every two of
+// its characters.
+func songWordCount(words []string) int {
+	n := 0
+	for _, w := range words {
+		n += max(1, (unspacedRunes(w)+1)/2)
+	}
+	return n
+}
+
 // trimmed reports whether anything was cut.
 func (t repeatTrim) trimmed() bool { return t.WordsCut > 0 || t.LinesCut > 0 }
 
@@ -65,7 +100,9 @@ func (t repeatTrim) degenerate() bool {
 // keeps three; identical lines following each other (case and
 // punctuation aside) beyond four keep four. Blank lines do not break a
 // run of lines; a section tag does, so a chorus that comes round again
-// is never counted against itself.
+// is never counted against itself. In a script written without spaces
+// (Chinese, Japanese, Thai) the phrase is one to eight characters, and
+// WordsCut counts characters.
 func trimRepeats(lyrics string) repeatTrim {
 	t := repeatTrim{Text: lyrics}
 	var out []string
@@ -101,7 +138,7 @@ func trimRepeats(lyrics string) repeatTrim {
 		}
 		out = append(out, line)
 		t.sungAfter++
-		t.wordsAfter += len(words)
+		t.wordsAfter += songWordCount(words)
 	}
 	if !t.trimmed() {
 		return t
@@ -122,13 +159,15 @@ func trimRepeats(lyrics string) repeatTrim {
 }
 
 // wordKeys reduces words to what they are compared on: lowercase
-// letters and digits only, so "Fire," and "fire!" are one word. A
-// token with neither is compared as written.
+// letters and digits only, so "Fire," and "fire!" are one word. The
+// marks a script writes its vowels and tones with are letters here:
+// without them two different Hindi or Thai words are one. A token with
+// none of these is compared as written.
 func wordKeys(words []string) []string {
 	keys := make([]string, len(words))
 	for i, w := range words {
 		key := strings.Map(func(r rune) rune {
-			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) {
 				return unicode.ToLower(r)
 			}
 			return -1
@@ -146,31 +185,60 @@ func wordKeys(words []string) []string {
 // the one carrying the run's closing punctuation. It returns the words
 // kept, how many were cut, and the longest run found. A word that is
 // itself a chant joined by hyphens ("la-la-la-la-la") is trimmed the
-// same way.
+// same way, and so is a word in a script written without spaces, whose
+// phrases are runs of characters.
 func trimPhraseRuns(words []string) (kept []string, cut, longest int) {
 	for i, w := range words {
-		parts := strings.Split(w, "-")
-		if len(parts) <= maxPhraseRepeats {
+		short, n, run := w, 0, 0
+		if parts := strings.Split(w, "-"); len(parts) > maxPhraseRepeats {
+			if out, c, r := trimAllRuns(parts, maxPhraseWords); c > 0 {
+				short, n, run = strings.Join(out, "-"), c, r
+			}
+		}
+		if unspacedRunes(short) > 0 {
+			if out, c, r := trimAllRuns(characters(short), maxPhraseRunes); c > 0 {
+				short, n, run = strings.Join(out, ""), n+c, max(run, r)
+			}
+		}
+		if n == 0 {
 			continue
 		}
-		if short, n, run := trimRuns(parts); n > 0 {
-			if kept == nil {
-				kept = slices.Clone(words)
-			}
-			kept[i] = strings.Join(short, "-")
-			cut += n
-			longest = max(longest, run)
+		if kept == nil {
+			kept = slices.Clone(words)
 		}
+		kept[i] = short
+		cut += n
+		longest = max(longest, run)
 	}
 	if kept != nil {
 		words = kept
 	}
-	// Cutting one run can uncover another ("a a a a b" four times over
-	// is, once each "a a a a" is cut, "a a a b" four times over), so
-	// the line is gone over until nothing more comes out. Every pass
-	// that goes round again has shortened the line.
+	out, n, run := trimAllRuns(words, maxPhraseWords)
+	return out, cut + n, max(longest, run)
+}
+
+// characters splits a word into its characters, each with the marks
+// and punctuation that follow it, so "头！" and "头，" compare as the
+// same character the way "fire!" and "fire," compare as the same word.
+func characters(word string) []string {
+	var out []string
+	for _, r := range word {
+		if len(out) > 0 && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			out[len(out)-1] += string(r)
+			continue
+		}
+		out = append(out, string(r))
+	}
+	return out
+}
+
+// trimAllRuns is trimRuns gone over until nothing more comes out.
+// Cutting one run can uncover another ("a a a a b" four times over is,
+// once each "a a a a" is cut, "a a a b" four times over). Every pass
+// that goes round again has shortened the line.
+func trimAllRuns(words []string, maxSize int) (kept []string, cut, longest int) {
 	for {
-		out, n, run := trimRuns(words)
+		out, n, run := trimRuns(words, maxSize)
 		words, cut, longest = out, cut+n, max(longest, run)
 		if n == 0 {
 			return words, cut, longest
@@ -178,13 +246,15 @@ func trimPhraseRuns(words []string) (kept []string, cut, longest int) {
 	}
 }
 
-// trimRuns is trimPhraseRuns for words already split.
-func trimRuns(words []string) (kept []string, cut, longest int) {
+// trimRuns cuts the runs of a repeated phrase of up to maxSize items
+// out of items already split: a line's words, a chant's syllables, or
+// the characters of a word written without spaces.
+func trimRuns(words []string, maxSize int) (kept []string, cut, longest int) {
 	keys := wordKeys(words)
 	kept = make([]string, 0, len(words))
 	for i := 0; i < len(words); {
 		size, repeats := 0, 1
-		for s := 1; s <= maxPhraseWords && i+s*(maxPhraseRepeats+1) <= len(words); s++ {
+		for s := 1; s <= maxSize && i+s*(maxPhraseRepeats+1) <= len(words); s++ {
 			n := 1
 			for j := i + s; j+s <= len(words) && slices.Equal(keys[i:i+s], keys[j:j+s]); j += s {
 				n++
