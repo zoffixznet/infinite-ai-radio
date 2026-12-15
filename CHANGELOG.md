@@ -24,8 +24,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or too long is thrown away. The unused ones are kept per theme in
   `premises.json` in the data directory and survive a restart. When no
   premise can be had, the songs take the theme's comma-separated parts
-  in turn, one per song, and the writing is not held up. Each batch is
-  logged (`premises_stocked`).
+  in turn, one per song, and the writing is not held up. Each refill of
+  a theme's premises - one request or several - is logged
+  (`premises_stocked`). The first song of a session or of a new theme
+  is not kept waiting for a full batch: it gets three premises from one
+  short request, or the first part of the theme if they take more than
+  twenty seconds. A premise whose lyric sheet was dropped goes to the
+  back of the line, and is set aside when a second sheet written from
+  it is dropped too (`premise_set_aside`). `iar export` writes premises
+  of its own and only reads `premises.json`, so it can run while the
+  radio plays without the two drawing the same subjects.
 - A song's record in `songbook.jsonl` carries the premise its words
   were written from (`premise`), so what a song was asked to be about
   can be looked up afterwards.
@@ -35,13 +43,19 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   six in all - are handed to it as words to plan and write the next
   song without, and a plan that leans on two of them anyway is asked
   for once more. A song whose hook or title is made of a worn word may
-  still sing it. After a restart the memory is read back from the
-  songbook.
+  still sing it. A song written in one pass - any language other than
+  English, and anything from `smoothbrain` - is checked once it is
+  written: a sheet that uses three or more of the worn words is asked
+  for once more, and of the two the one that uses fewer is sung
+  (`lyrics_worn_retry`, `lyrics_worn_kept`). After a restart the memory
+  is read back from the songbook.
 - Runaway repeats are trimmed out of every lyric sheet, whichever
   writer and language it came from: within a line, a phrase of up to
   four words that follows itself more than three times keeps three,
-  and a line that follows itself more than four times keeps four. An
-  ordinary chorus that sings its hook four times is left as written. A
+  and a line that follows itself more than four times keeps four. In
+  a language written without spaces (Chinese, Japanese, Thai) the
+  phrase is one to eight characters. An ordinary chorus that sings its
+  hook four times is left as written. A
   sheet that was little more than the repeat is asked for once more,
   then dropped and never sung. Trims and drops are logged
   (`lyrics_repeats_trimmed`, `lyrics_repeats_dropped`).

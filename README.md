@@ -300,6 +300,18 @@ then "defiance", and round again - and the writing carries on; premises
 are tried for again ten minutes later. The premise a song was written
 from is recorded with it in `songbook.jsonl`.
 
+The first song of a session, or of a theme the radio has no premises
+for yet, is not kept waiting for all that: it gets three premises from
+a single short request, and if even those are not written within twenty
+seconds it is written from the first part of the theme. The round of
+songs that follows fills the pool the usual way. A premise whose lyric
+sheet had to be dropped (see below) goes to the back of the line, and
+is set aside for good if a second sheet written from it is dropped too.
+`iar export` writes premises of its own for the songs it renders: it
+reads `premises.json` to stay off what the radio's songs were about,
+takes nothing from it and never writes to it, so it can run while the
+radio plays.
+
 Two more things keep one session's songs apart. The writer remembers
 what the last 20 lyric sheets in each language were made of and is
 handed the words they wore out - at most six - as words to write the
@@ -308,14 +320,24 @@ sheets carry it, a plain everyday word ("stands", "slow") only once
 two fifths do, and the words no line can do without ("know", "feel")
 never. A song whose hook or title is made of one of them may still
 sing it. After a restart that memory is read back from the songbook.
+`scribe` holds its English songs to those words as it plans and writes
+them. A song written in one pass - any language other than English,
+and anything from `smoothbrain` - is checked once it is written: a
+sheet built on three or more of the worn words is asked for once more,
+and of the two sheets the one that uses fewer of them is sung. (Not
+while the music engine is rendering beside the writer, where a second
+sheet would take too long.)
+
 And every sheet is checked for runaway repeats once it is written,
 whichever writer and language it came from: within a line, a phrase of
 up to four words that follows itself more than three times keeps
 three, and a line that follows itself more than four times keeps four.
-A chorus that sings its hook four times running is left exactly as
-written. A sheet that was little more than the repeat - over half its
-lines gone, or too little left to be a song - is asked for once more,
-and dropped if the second is no better: no song is made from it.
+In a language written without spaces - Chinese, Japanese, Thai - the
+phrase is one to eight characters. A chorus that sings its hook four
+times running is left exactly as written. A sheet that was little more
+than the repeat - over half its lines gone, or too little left to be a
+song - is asked for once more, and dropped if the second is no better:
+no song is made from it.
 
 Songs are named from their own words, in the same breath as the words
 are written - before the song is planned, rendered or heard. The name
@@ -1210,7 +1232,8 @@ Inside the data directory:
 - `premises.json` - the song premises written ahead and not yet used,
   kept per theme, with what the next ones must differ from (see
   [Lyrics](#lyrics)). Safe to delete while the radio is stopped: the
-  premises are written again as songs need them
+  premises are written again as songs need them. Only the radio writes
+  it; `iar export` reads it and leaves it as it was
 - `snippets/<tag>/` - tracks captured with the save command, one
   directory per tag (`untagged/` when none was given)
 - `remote/` - the phone remote's accounts and login sessions
@@ -1344,13 +1367,18 @@ log, which has the full story including the engine's own output.
   the same song can be compared by what they were asked to be about. A
   `premise` holding a few words of the theme instead of a paragraph
   means no premise could be had for that song and it took one part of
-  the theme: the log has one `premises_stocked` line per batch, with
-  how many premises were kept (`count`), how many were thrown away
-  (`rejected`), the model and the seconds it took, and the reason when
-  a batch failed. A `count` of 0 time after time points at the model:
-  `iar doctor` names the one in use, and `ollama.model` sets another.
-  To start a theme's premises over, stop the radio and delete
-  `premises.json` from the data directory.
+  the theme: the log has one `premises_stocked` line per refill - a
+  refill is one request of eight premises or several, so `count` can be
+  more than eight - with how many premises were kept (`count`), how
+  many were thrown away (`rejected`), the model and the seconds it
+  took, and the reason when a request failed. A `count` of 0 time
+  after time points at the model: `iar doctor` names the one in use,
+  and `ollama.model` sets another. The first song of a session is the
+  usual one to carry part of the theme: its premises are given twenty
+  seconds. A `premise_set_aside` line names a premise that was dropped
+  from the pool because two lyric sheets written from it were. To start
+  a theme's premises over, stop the radio and delete `premises.json`
+  from the data directory.
 
   One word in song after song is what the writer's memory of recent
   songs is for: it takes three songs sharing a word before the word
@@ -1358,8 +1386,14 @@ log, which has the full story including the engine's own output.
   the next song without it - at most six words at a time, the most
   worn first. A plan that leans on two worn words anyway is asked for
   once more (`scribe_brief_worn` in the log), and the second answer
-  stands. The memory holds the last 20 sheets, so a word can still
-  turn up in several of a session's first songs before it is noticed.
+  stands. A song written in one pass (any language other than English,
+  or `smoothbrain`) that uses three of them is asked for once more as
+  well: `lyrics_worn_retry` lists the words, and `lyrics_worn_kept`
+  says which of the two sheets was sung and how many worn words each
+  held. The memory holds the last 20 sheets, so a word can still turn
+  up in several of a session's first songs before it is noticed, and a
+  small model writing a language it knows few words of will keep
+  coming back to the ones it has.
   A chorus of one word shouted over and over is trimmed: the log has a
   `lyrics_repeats_trimmed` line for each sheet that had repeats cut,
   with the words and lines removed and the longest run found, and a
