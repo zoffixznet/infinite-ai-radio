@@ -248,12 +248,13 @@ Vocal tracks get their words from a pluggable lyric writer; two are
 built in:
 
 - `scribe` (the default) plans each song before writing it: it pins the
-  theme down to concrete images, gives every section its own job and its
-  own rhyme sound, writes one section at a time, and checks every draft
-  against a pronouncing dictionary - syllable counts, rhyme schemes,
-  clichés, repetition budgets and theme coverage - sending corrections
-  back for anything that fails. The dictionary machinery is
-  English-only; in any other sung language scribe writes in one pass.
+  song's subject down to concrete images, gives every section its own
+  job and its own rhyme sound, writes one section at a time, and checks
+  every draft against a pronouncing dictionary - syllable counts, rhyme
+  schemes, clichés, repetition budgets and whether each section keeps to
+  the song's own plan - sending corrections back for anything that
+  fails. The dictionary machinery is English-only; in any other sung
+  language scribe writes in one pass.
 - `smoothbrain` writes each song from one quick prompt: no plan, no
   revision. Faster and much simpler; pick it when you want words on a
   budget.
@@ -262,6 +263,49 @@ built in:
 choice is saved with the session. Lyric writing runs through Ollama;
 without a daemon the engine's own planner invents words from the theme
 instead.
+
+**What each song is about.** A session's theme - "add vocals about
+winning", or a preset's own - is a handful of words, and a writer asked
+for a song about the same handful of words every time writes the same
+song every time. So before any words are written, the theme is turned
+into *premises*: short paragraphs, each one a single scene from one
+particular person's life - who they are, where they are, what pushes
+against them and what they do about it - that carries the theme's
+feeling without naming it or reusing its words. Every song is written
+from a premise of its own: a session about defiance gets a ferry pilot
+holding the last crossing for a late passenger, then a night nurse,
+then a welder, rather than song after song about fire and chains. A
+session with no theme gets premises drawn from the mood of its music.
+Premises are always written in English; the song is then written in
+whatever language it is sung in.
+
+Premises come from the same Ollama model as the words, eight at a time,
+as part of writing the song words. Each batch is told what was written
+before it, and every premise is checked: one that repeats an earlier
+premise, restates the theme in the theme's own words, makes the music
+itself its subject, or is too short or too long is thrown away. The
+ones not yet used are kept per theme in `premises.json` in the data
+directory, so a restart - or coming back to a theme from last week -
+picks up where it left off. When no premise can be had (the model wrote
+none that passed), the songs take the theme's comma-separated parts in
+turn, one per song - "inner fire", then "defiance", and round again -
+and the writing carries on; premises are tried for again ten minutes
+later. The premise a song was written from is recorded with it in
+`songbook.jsonl`.
+
+Two more things keep one session's songs apart. The writer remembers
+what the last 20 lyric sheets in each language were made of, and the
+words that turn up in about a third of them are handed to it as words
+to build the next song without; after a restart that memory is read
+back from the songbook. And every sheet is checked for runaway repeats
+once it is written, whichever writer and language it came from: within
+a line, a phrase of up to four words that follows itself more than
+three times keeps three, and a line that follows itself more than four
+times keeps four. A chorus that sings its hook four times running is
+left exactly as written. A sheet that was little more than the repeat -
+over half its lines gone, or too little left to be a song - is asked
+for once more, and dropped if the second is no better: no song is made
+from it.
 
 Songs are named from their own words, in the same breath as the words
 are written - before the song is planned, rendered or heard. The name
@@ -1151,7 +1195,12 @@ Inside the data directory:
   it holds follows the batch ladder and the `buffer` settings - up to
   about 245 songs, around 1.2 GB, at the defaults
 - `songbook.jsonl` - one line per song the radio has made: the file's
-  hash, its name, words and prompt, and where it was saved
+  hash, its name, words and prompt, the premise the words were written
+  from, and where it was saved
+- `premises.json` - the song premises written ahead and not yet used,
+  kept per theme, with what the next ones must differ from (see
+  [Lyrics](#lyrics)). Safe to delete while the radio is stopped: the
+  premises are written again as songs need them
 - `snippets/<tag>/` - tracks captured with the save command, one
   directory per tag (`untagged/` when none was given)
 - `remote/` - the phone remote's accounts and login sessions
@@ -1276,6 +1325,30 @@ log, which has the full story including the engine's own output.
   `lyrics_wrong_language_backoff` line whenever the pause changes.
   Many drops point at the model: `iar doctor` names the one in use,
   and `ollama.model` sets another.
+- **Songs repeating a subject or a word** - each song is written from
+  a premise of its own (see [Lyrics](#lyrics)), and `songbook.jsonl`
+  keeps it in the song's `premise` field, so two songs that sound like
+  the same song can be compared by what they were asked to be about. A
+  `premise` holding a few words of the theme instead of a paragraph
+  means no premise could be had for that song and it took one part of
+  the theme: the log has one `premises_stocked` line per batch, with
+  how many premises were kept (`count`), how many were thrown away
+  (`rejected`), the model and the seconds it took, and the reason when
+  a batch failed. A `count` of 0 time after time points at the model:
+  `iar doctor` names the one in use, and `ollama.model` sets another.
+  To start a theme's premises over, stop the radio and delete
+  `premises.json` from the data directory.
+
+  One word in song after song is what the writer's memory of recent
+  songs is for: it takes three songs sharing a word before the word
+  counts as worn, and from then on the writer is told to build the next
+  song without it. A plan that leans on two worn words anyway is asked
+  for once more (`scribe_brief_worn` in the log), and the second answer
+  stands. A chorus of one word shouted over and over is trimmed: the
+  log has a `lyrics_repeats_trimmed` line for each sheet that had
+  repeats cut, with the words and lines removed and the longest run
+  found, and a `lyrics_repeats_dropped` line for each sheet that was
+  nothing but the repeat twice running and was never sung.
 - **Where did the older log lines go?** - each log is capped
   (`log_max_mb`, `engine_log_max_mb`); at its cap it moves to
   `logs/<name>.log.1`, the one before that to `.log.2`, so the two

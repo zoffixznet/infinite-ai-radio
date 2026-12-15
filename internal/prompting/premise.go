@@ -267,11 +267,23 @@ func (st *premiseStore) saveLocked() {
 		if err := os.MkdirAll(filepath.Dir(st.path), 0o755); err != nil {
 			return err
 		}
-		tmp := st.path + ".tmp"
-		if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		// A temporary file of its own: an export running beside the
+		// radio keeps its pools in the same place.
+		tmp, err := os.CreateTemp(filepath.Dir(st.path), filepath.Base(st.path)+".*.tmp")
+		if err != nil {
 			return err
 		}
-		return os.Rename(tmp, st.path)
+		_, err = tmp.Write(raw)
+		if cerr := tmp.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = os.Rename(tmp.Name(), st.path)
+		}
+		if err != nil {
+			os.Remove(tmp.Name())
+		}
+		return err
 	}()
 	if err != nil && !st.saveFailed {
 		st.log.Warn("song premises not saved; a restart writes them again", "event", "premises_save_failed",
@@ -485,17 +497,16 @@ var premiseMusicWords = wordList("song sing music guitar band synth melody rap d
 // premiseMusicFault rejects a premise that turned the music into its
 // subject: it names the session's genre, or leans on music words.
 func premiseMusicFault(src premiseSource, pr Premise) string {
-	text := pr.Summary + " " + pr.Text
-	hits := 0
-	for stem := range contentStems(text) {
-		if premiseMusicWords[stem] {
-			hits++
+	flat := " " + flattenWords(pr.Summary+" "+pr.Text) + " "
+	hits := map[string]bool{}
+	for _, w := range strings.Fields(flat) {
+		if stem := wordStem(w); premiseMusicWords[stem] {
+			hits[stem] = true
 		}
 	}
-	if hits >= 2 {
+	if len(hits) >= 2 {
 		return "is about music"
 	}
-	flat := " " + flattenWords(text) + " "
 	for _, mark := range genreMarks(src.Genres) {
 		if strings.Contains(flat, " "+mark+" ") {
 			return "names the genre"
@@ -861,6 +872,9 @@ type premiseRefill struct {
 func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, want, batch int, stop func() bool) premiseRefill {
 	var res premiseRefill
 	key := src.key()
+	// No more than the pool holds: a round deeper than that is topped
+	// up again as its sheets use the premises up.
+	want = min(want, premiseUnusedMax)
 	if have, resting := st.status(key); have >= want || resting {
 		return res
 	}
@@ -928,7 +942,9 @@ func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, w
 	}
 	res.Seconds = time.Since(start).Seconds()
 	st.mu.Lock()
-	if res.Accepted == 0 && (res.Calls > 0 || res.Err != nil) {
+	// A refill cut short by its caller - a steer, the round's budget -
+	// says nothing about the model, and rests nothing.
+	if res.Accepted == 0 && (res.Calls > 0 || res.Err != nil) && ctx.Err() == nil {
 		st.poolLocked(key).restUntil = time.Now().Add(premiseRest)
 	}
 	st.saveLocked()
@@ -950,8 +966,9 @@ func (b *Builder) premiseSource(s *session.Session, r Rendered) premiseSource {
 		src.Genres = append(src.Genres, s.Spec.Genre...)
 	}
 	// The base prompt's first tag anchors the style, whether or not it
-	// was ever parsed into the genre list.
-	if first, _, _ := strings.Cut(s.BasePrompt, ","); strings.TrimSpace(first) != "" {
+	// was ever parsed into the genre list. A prompt written as a
+	// sentence has no tag to take.
+	if first, _, _ := strings.Cut(s.BasePrompt, ","); len(strings.Fields(first)) >= 1 && len(strings.Fields(first)) <= 4 {
 		src.Genres = append(src.Genres, strings.TrimSpace(first))
 	}
 	return src

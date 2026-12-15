@@ -186,6 +186,7 @@ func TestPremisesThatBreakTheRulesAreRejected(t *testing.T) {
 		{"too long", with(func(p map[string]string) { p["turn"] = madeUpWords(77, 120) }), "wrong length"},
 		{"the theme restated", with(func(p map[string]string) { p["trouble"] += " the chains hold and the fire dies" }), "restates the theme"},
 		{"making music", with(func(p map[string]string) { p["place"] += " his band tunes a guitar" }), "is about music"},
+		{"singing", with(func(p map[string]string) { p["turn"] = "She sings her songs to the " + p["turn"] }), "is about music"},
 		{"the genre named", with(func(p map[string]string) { p["place"] += " a nu-metal hum fills the hall" }), "names the genre"},
 		{"the same summary", with(func(p map[string]string) { p["summary"] = good["summary"] }), "repeats a summary"},
 	} {
@@ -246,6 +247,15 @@ func TestPremiseRefillIsBounded(t *testing.T) {
 	m = &premiseLLM{reply: func(int) string { return `{"title":"Not A Batch"}` }}
 	if res := st.stock(context.Background(), m.llm(), nuMetal, 5, premiseBatch, nil); res.Calls != 1 || res.Err == nil {
 		t.Fatalf("refill against a helper that writes no premises = %+v", res)
+	}
+	// A refill cut short by its caller is not the model's failure: the
+	// pool is not rested for it.
+	st = newPremiseStore(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	m = &premiseLLM{reply: func(int) string { cancel(); return `{"premises":[]}` }}
+	st.stock(ctx, m.llm(), nuMetal, 5, premiseBatch, nil)
+	if _, resting := st.status(nuMetal.key()); resting {
+		t.Fatal("a refill its caller cut short rested the pool")
 	}
 	// A round that is no longer wanted asks for nothing.
 	st = newPremiseStore(nil)
@@ -400,6 +410,47 @@ func TestEachSheetIsWrittenFromItsOwnPremise(t *testing.T) {
 	b.StockLyrics(context.Background(), s, 4, nil)
 	if n := f.premiseCalls.Load(); n != 1 {
 		t.Fatalf("a stocked pool was refilled: %d premise calls", n)
+	}
+}
+
+// A round that uses the pool up part-way has it topped up again, so
+// its later sheets still get premises of their own and not the theme.
+func TestADeepRoundTopsThePoolUpAgain(t *testing.T) {
+	f := &fakeOllama{
+		reply:      "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
+		situations: situationsJSON(premiseSeedsPerCall),
+		// A model that only ever gets one premise through per call.
+		premises: func(n int) string { return premiseBatchJSON(n * 100) },
+	}
+	srv := f.server(t)
+	defer srv.Close()
+	b := probedBuilder(t, srv)
+	s := wordsmithSession()
+	s.LyricsTheme = nuMetal.Theme
+
+	if wrote := b.StockLyrics(context.Background(), s, 5, nil); wrote != 5 {
+		t.Fatalf("wrote %d sheets, want 5", wrote)
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		premise := b.BuildSpec(context.Background(), s, 150).Premise
+		if len(strings.Fields(premise)) < premiseMinWords || seen[premise] {
+			t.Fatalf("song %d was written from %q", i+1, premise)
+		}
+		seen[premise] = true
+	}
+	// Three calls before the round (the one its size needs and two to
+	// spare), then one for each sheet that found the pool dry.
+	if n := f.premiseCalls.Load(); n != 5 {
+		t.Fatalf("%d premise calls, want 5", n)
+	}
+
+	// However deep the round, no more is stocked than the pool holds.
+	st := newPremiseStore(nil)
+	m := &premiseLLM{}
+	res := st.stock(context.Background(), m.llm(), nuMetal, 1000, premiseBatch, nil)
+	if have, _ := st.status(nuMetal.key()); have != premiseUnusedMax || res.Rejected != 0 || res.Calls != premiseUnusedMax/premiseBatch {
+		t.Fatalf("a round of 1000 stocked %d premises in %d calls with %d rejected", have, res.Calls, res.Rejected)
 	}
 }
 

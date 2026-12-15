@@ -594,6 +594,9 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 			}
 			continue
 		}
+		// A round deeper than the pool runs it dry part-way: it is
+		// topped up again here, and is left alone when it is stocked.
+		b.stockPremises(ctx, src, 1, func() bool { return stop != nil && stop(wrote) })
 		premise := b.takePremise(src)
 		req := LyricsRequest{
 			Style:        r.Caption,

@@ -6,6 +6,53 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Every song gets a subject of its own. A session's theme is first
+  turned into premises - short paragraphs, each one a concrete scene
+  from one person's life that carries the theme's feeling without
+  naming it or reusing its words - and each song is written from a
+  different one, so a session about defiance is no longer song after
+  song about fire and chains. A session with no theme gets premises
+  drawn from the mood of its music. Premises are written by the lyric
+  writer's model, eight at a time, as part of writing the song words;
+  each batch is told what came before it, and a premise that repeats an
+  earlier one, restates the theme in its own words, is about making
+  music, or is too short or too long is thrown away. The unused ones
+  are kept per theme in `premises.json` in the data directory and
+  survive a restart. When no premise can be had, the songs take the
+  theme's comma-separated parts in turn, one per song, and the writing
+  is not held up. Each batch is logged (`premises_stocked`).
+- A song's record in `songbook.jsonl` carries the premise its words
+  were written from (`premise`), so what a song was asked to be about
+  can be looked up afterwards.
+- The lyric writer remembers what the last 20 sheets in each language
+  were made of. Words that turn up in about a third of them are handed
+  to it as words to build the next song without, and a plan that leans
+  on two of them anyway is asked for once more. After a restart the
+  memory is read back from the songbook.
+- Runaway repeats are trimmed out of every lyric sheet, whichever
+  writer and language it came from: within a line, a phrase of up to
+  four words that follows itself more than three times keeps three,
+  and a line that follows itself more than four times keeps four. An
+  ordinary chorus that sings its hook four times is left as written. A
+  sheet that was little more than the repeat is asked for once more,
+  then dropped and never sung. Trims and drops are logged
+  (`lyrics_repeats_trimmed`, `lyrics_repeats_dropped`).
+
+### Changed
+
+- The lyric writer no longer holds every song to the theme's own
+  words. It used to throw away a plan that did not carry half of them,
+  require one in the hook, and tell every chorus to mention the first
+  three, which is how one theme became the same few words in nearly
+  every song. The plan is now made from the song's premise, the hook
+  has to come from the plan's own nouns, verbs and images, and each
+  section is held to the plan's nouns. The rhyme, syllable and
+  structure rules are unchanged. The one-pass writing for languages
+  other than English, and `smoothbrain`, are given the premise as their
+  topic as well.
+
 ## [2.1.10] - 2026-11-11
 
 ### Changed
