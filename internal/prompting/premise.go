@@ -40,6 +40,9 @@ type Premise struct {
 	Summary string `json:"summary,omitempty"`
 	// Text is the paragraph the song is written from.
 	Text string `json:"text"`
+	// Drops counts the sheets written from this premise that were
+	// thrown away: one line over and over, or the wrong language.
+	Drops int `json:"drops,omitempty"`
 	// facet marks a stand-in taken from the theme's own words when no
 	// premise could be made. It belongs to no pool and is never put
 	// back in one.
@@ -55,6 +58,15 @@ const (
 	// the graphics card and the writer runs on the processor, where a
 	// full batch takes minutes.
 	premiseBatchCrowded = 4
+	// premiseBatchOpener is the batch for a round of one sheet that
+	// finds the pool empty: a session's first song, or the first after
+	// a new theme. A full batch and the angles it starts from would
+	// hold that song's words back twice as long, so it gets a small
+	// batch with no angle call, and the round after it does the rest.
+	premiseBatchOpener = 3
+	// premiseMaxDrops is how many sheets written from one premise may
+	// be thrown away before the premise is: the second.
+	premiseMaxDrops = 2
 	// premiseRecentShown is how many recent summaries a call is given
 	// to steer away from; premiseRecentKept is how many premises a new
 	// one is compared against.
@@ -93,6 +105,12 @@ const (
 	// facets meanwhile.
 	premiseRest = 10 * time.Minute
 )
+
+// premiseOpenerBudget bounds the opener's premise step (see
+// premiseBatchOpener). When it runs out the song is written from one
+// of the theme's facets and the pool is not rested: the next round
+// refills it at leisure.
+var premiseOpenerBudget = 20 * time.Second
 
 const premiseSystem = "You help a songwriter fill an album. You turn the album's short theme into song premises: " +
 	"each premise describes what one song is about - one angle on the theme, the song's mood, and what it dwells on - " +
@@ -232,6 +250,22 @@ func (st *premiseStore) open(path string) {
 	}
 }
 
+// read loads the pools kept at path as something to steer away from
+// and nothing more: the premises written there are remembered, none of
+// the unused ones is taken, and nothing is ever written back. It is
+// for a builder that runs beside the one the file belongs to. Two
+// that both drew from the file would hand out the same premises, and
+// whichever saved last would undo the other.
+func (st *premiseStore) read(path string) {
+	st.open(path)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.path = ""
+	for _, p := range st.pools {
+		p.Unused, p.Angles = nil, nil
+	}
+}
+
 // poolLocked returns the pool for key, creating it (st.mu held). The
 // least recently used pools beyond the cap are forgotten.
 func (st *premiseStore) poolLocked(key string) *premisePool {
@@ -327,8 +361,9 @@ func (st *premiseStore) take(key string) (Premise, bool) {
 	return out, true
 }
 
-// giveBack returns a premise whose sheet was never written, to be the
-// next one handed out.
+// giveBack returns a premise whose sheet was never written - the call
+// failed, or was cut short - to be the next one handed out: nothing
+// says the premise had a part in it.
 func (st *premiseStore) giveBack(key string, pr Premise) {
 	if pr.facet || pr.Text == "" {
 		return
@@ -346,6 +381,34 @@ func (st *premiseStore) giveBack(key string, pr Premise) {
 		p.Unused = p.Unused[:premiseUnusedMax]
 	}
 	st.saveLocked()
+}
+
+// dropped takes back a premise whose sheet was written and thrown
+// away: one line over and over, or the wrong language. The premise may
+// be what set the writer off, so it goes to the back of the pool,
+// behind every premise not yet tried, and one whose second sheet is
+// dropped is not kept at all - handed out next, it would be dropped
+// again, and the writer rested over a single premise while the good
+// ones waited behind it. It reports whether the premise was kept.
+func (st *premiseStore) dropped(key string, pr Premise) bool {
+	if pr.facet || pr.Text == "" {
+		return true
+	}
+	pr.Drops++
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	p := st.poolLocked(key)
+	for _, have := range p.Unused {
+		if have.Text == pr.Text {
+			return true
+		}
+	}
+	if pr.Drops >= premiseMaxDrops || len(p.Unused) >= premiseUnusedMax {
+		return false
+	}
+	p.Unused = append(p.Unused, pr)
+	st.saveLocked()
+	return true
 }
 
 // nextFacet is the stand-in subject when no premise can be had: the
@@ -882,13 +945,42 @@ type premiseRefill struct {
 	Seconds float64
 }
 
+// refillPlan is how one refill goes about its work.
+type refillPlan struct {
+	// batch is how many premises a call asks for.
+	batch int
+	// angles asks the model for starting points when the pool is short
+	// of them; without it a call uses what angles are left, or none.
+	angles bool
+	// maxCalls caps the premise calls; zero leaves it to the size of
+	// the refill.
+	maxCalls int
+	// budget bounds the whole refill; zero leaves each call its own
+	// time. A refill that runs out of it rests nothing.
+	budget time.Duration
+}
+
 // stock tops the pool for src up to want unused premises, a batch per
 // call. The work is bounded: the calls the size needs plus a couple to
 // spare, and it stops at the first call that fails or answers with no
 // batch at all. A refill that produces nothing rests the pool.
 func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, want, batch int, stop func() bool) premiseRefill {
+	return st.refillPool(ctx, llm, src, want, refillPlan{batch: batch, angles: true}, stop)
+}
+
+// stockOpener makes sure one premise is waiting, and holds the song
+// that waits for it as little as it can: one small batch, no angle
+// call, inside premiseOpenerBudget.
+func (st *premiseStore) stockOpener(ctx context.Context, llm LLM, src premiseSource, stop func() bool) premiseRefill {
+	return st.refillPool(ctx, llm, src, 1,
+		refillPlan{batch: premiseBatchOpener, maxCalls: 1, budget: premiseOpenerBudget}, stop)
+}
+
+// refillPool is stock and stockOpener.
+func (st *premiseStore) refillPool(ctx context.Context, llm LLM, src premiseSource, want int, plan refillPlan, stop func() bool) premiseRefill {
 	var res premiseRefill
 	key := src.key()
+	batch := plan.batch
 	// No more than the pool holds: a round deeper than that is topped
 	// up again as its sheets use the premises up.
 	want = min(want, premiseUnusedMax)
@@ -904,12 +996,20 @@ func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, w
 	batch = max(batch, 1)
 	start := time.Now()
 	maxCalls := (want-have+batch-1)/batch + premiseSpareCalls
+	if plan.maxCalls > 0 {
+		maxCalls = min(maxCalls, plan.maxCalls)
+	}
+	if plan.budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, plan.budget)
+		defer cancel()
+	}
 	noThink := false
 	for res.Calls < maxCalls && ctx.Err() == nil && (stop == nil || !stop()) {
 		if have, _ := st.status(key); have >= want {
 			break
 		}
-		if st.angleCount(key) < batch {
+		if plan.angles && st.angleCount(key) < batch {
 			callCtx, cancel := context.WithTimeout(ctx, chatTimeout)
 			raw, err := llm.ChatWith(callCtx, premiseAngleSystem, premiseAnglePrompt(src), ChatOpts{
 				Format: premiseAngleSchema, Temperature: 1, Think: &noThink,
@@ -958,7 +1058,7 @@ func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, w
 	}
 	res.Seconds = time.Since(start).Seconds()
 	st.mu.Lock()
-	// A refill cut short by its caller - a steer, the round's budget -
+	// A refill cut short - a steer, the round's budget, the opener's -
 	// says nothing about the model, and rests nothing.
 	if res.Accepted == 0 && (res.Calls > 0 || res.Err != nil) && ctx.Err() == nil {
 		st.poolLocked(key).restUntil = time.Now().Add(premiseRest)
@@ -970,9 +1070,19 @@ func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, w
 
 // SetPremiseFile names the file the song premises are kept in, and
 // reads what a previous run left there. Without it the premises live
-// in memory only.
+// in memory only. The file belongs to one builder at a time: a second
+// one beside it uses ReadPremiseFile.
 func (b *Builder) SetPremiseFile(path string) {
 	b.premises.open(path)
+}
+
+// ReadPremiseFile reads the premises another builder keeps at path, so
+// the ones written here take other angles, and leaves the file alone:
+// none of its unused premises is taken and nothing is written to it.
+// An export uses it, since it may run while the radio plays. This
+// builder's own premises live in memory only.
+func (b *Builder) ReadPremiseFile(path string) {
+	b.premises.read(path)
 }
 
 // premiseSource names what the session's premises are made from.
@@ -1003,7 +1113,23 @@ func (b *Builder) stockPremises(ctx context.Context, src premiseSource, want int
 	if b.engineBusyNow() {
 		batch = premiseBatchCrowded
 	}
-	res := b.premises.stock(ctx, b.ollama, src, want, batch, stop)
+	b.logRefill(src, b.premises.stock(ctx, b.ollama, src, want, batch, stop))
+}
+
+// stockOpenerPremise is stockPremises for a round of one sheet: the
+// song that waits for it is the one the listener is waiting for, so an
+// empty pool gets a small batch inside a short budget (see
+// premiseBatchOpener) and the full refill is left to the round after.
+func (b *Builder) stockOpenerPremise(ctx context.Context, src premiseSource, stop func() bool) {
+	if !b.helperUsable() {
+		return
+	}
+	b.logRefill(src, b.premises.stockOpener(ctx, b.ollama, src, stop))
+}
+
+// logRefill writes the one log line a refill gets; a pool that was
+// already stocked gets none.
+func (b *Builder) logRefill(src premiseSource, res premiseRefill) {
 	if res.Calls == 0 && res.Err == nil {
 		return
 	}
@@ -1026,8 +1152,19 @@ func (b *Builder) takePremise(src premiseSource) Premise {
 	return b.premises.nextFacet(src.key(), src.Theme)
 }
 
-// returnPremise puts back the premise of a sheet that failed or was
-// dropped, so the next sheet is written from it.
+// returnPremise puts back the premise of a sheet that was never
+// written - the call failed or came back empty - so the next sheet is
+// written from it.
 func (b *Builder) returnPremise(src premiseSource, pr Premise) {
 	b.premises.giveBack(src.key(), pr)
+}
+
+// premiseDropped takes back the premise of a sheet that was written
+// and dropped. It waits behind the premises not yet tried, and is set
+// aside for good when a second sheet written from it is dropped too.
+func (b *Builder) premiseDropped(src premiseSource, pr Premise) {
+	if !b.premises.dropped(src.key(), pr) {
+		b.log.Info("song premise set aside: the sheets written from it were dropped",
+			"event", "premise_set_aside", "summary", pr.Summary, "dropped_sheets", pr.Drops+1)
+	}
 }

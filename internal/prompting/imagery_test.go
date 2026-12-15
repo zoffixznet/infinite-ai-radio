@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"iar/internal/session"
 )
 
 // harborSheet is one synthetic English sheet: a few lines every sheet
@@ -190,5 +192,118 @@ func TestWornWordsAreSeededAndReachTheWriter(t *testing.T) {
 	f.mu.Unlock()
 	if !strings.Contains(fourth, "lighthouse") {
 		t.Fatalf("three sheets about a lighthouse did not wear the word out:\n%s", fourth)
+	}
+}
+
+// shelfTexts lists the words of the sheets waiting on the session's
+// shelf, without taking one.
+func shelfTexts(b *Builder, s *session.Session) []string {
+	key := b.lyricsKey(b.generatorFor(s), s, Render(s))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, st := range b.lyrReady[key] {
+		out = append(out, st.Text)
+	}
+	return out
+}
+
+// The writers that write a sheet in one pass - every language but
+// English, and smoothbrain in any - have no plan to hold to the worn
+// words, so the finished sheet is held to them: one built on three is
+// asked for once more, told which, and of the two the one that leans
+// on fewer is the song. The song is never lost to this.
+func TestASheetLeaningOnWornWordsIsAskedForAgain(t *testing.T) {
+	// Five words wear out: dilim, gabi, hakbang, tulay, tumatakbo.
+	seed := func(b *Builder) {
+		for i := 0; i < 6; i++ {
+			b.SeedImagery("tl", fmt.Sprintf("[Verse 1]\nHindi ako tumatakbo sa dilim ng gabi\nBawat hakbang, tulay %d\n\n[Chorus]\nTumatakbo, tumatakbo!", i))
+		}
+	}
+	leaning := "[Verse 1]\nTumatakbo ako sa dilim ng gabi\nIsang hakbang pa sa tulay\n\n[Chorus]\nLiwanag, liwanag sa dulo"
+	lessLeaning := "[Verse 1]\nTumatakbo ako sa ulan\nIsang hakbang pa sa bundok\n\n[Chorus]\nLiwanag, liwanag sa dulo"
+	fresh := moreTagalogSheets[1]
+	for _, tc := range []struct {
+		name   string
+		gen    string
+		sheets []string
+		busy   bool
+		calls  int32
+		sung   string
+		kept   string
+	}{
+		{"scribe, a fresh second sheet", "scribe", []string{leaning, fresh}, false, 2, fresh, "second"},
+		{"smoothbrain, a fresh second sheet", "smoothbrain", []string{leaning, fresh}, false, 2, fresh, "second"},
+		{"a second sheet that leans less", "scribe", []string{leaning, lessLeaning}, false, 2, lessLeaning, "second"},
+		{"a second sheet no better", "scribe", []string{leaning, leaning}, false, 2, leaning, "first"},
+		{"a second sheet in English", "scribe", []string{leaning, englishSheet}, false, 2, leaning, "first"},
+		{"a second sheet that is a loop", "scribe", []string{leaning, loopedSheet}, false, 2, leaning, "first"},
+		{"two worn words are chance", "scribe", []string{lessLeaning, fresh}, false, 1, lessLeaning, ""},
+		{"beside the music engine", "scribe", []string{leaning, fresh}, true, 1, leaning, ""},
+	} {
+		f := &langFake{sheets: tc.sheets, names: []string{tagalogName}}
+		logs := &logSink{}
+		b := langBuilder(t, f, logs)
+		s := tagalogSession(b)
+		s.LyricsGenerator = tc.gen
+		seed(b)
+		b.SetEngineBusy(tc.busy)
+
+		if wrote := b.StockLyricsRound(context.Background(), s, 1, nil); wrote != 1 {
+			t.Fatalf("%s: wrote %d sheets, want 1", tc.name, wrote)
+		}
+		if n := f.lyric.Load(); n != tc.calls {
+			t.Fatalf("%s: the writer was asked %d times, want %d", tc.name, n, tc.calls)
+		}
+		if got := shelfTexts(b, s); len(got) != 1 || got[0] != tc.sung {
+			t.Fatalf("%s: the song's words are:\n%s", tc.name, strings.Join(got, "\n--\n"))
+		}
+		retries, kept := logs.events("lyrics_worn_retry"), logs.events("lyrics_worn_kept")
+		if tc.kept == "" {
+			if len(retries) != 0 || len(kept) != 0 {
+				t.Fatalf("%s: logged %v %v", tc.name, retries, kept)
+			}
+			continue
+		}
+		if len(retries) != 1 || retries[0]["words"] != "dilim, gabi, hakbang, tulay, tumatakbo" ||
+			len(kept) != 1 || kept[0]["kept"] != tc.kept || kept[0]["worn_first"] != float64(5) {
+			t.Fatalf("%s: logged %v %v", tc.name, retries, kept)
+		}
+		f.mu.Lock()
+		first, second := f.users[0], f.users[1]
+		f.mu.Unlock()
+		const again = "The previous attempt was thrown away for leaning on: dilim, gabi, hakbang, tulay, tumatakbo."
+		if strings.Contains(first, "previous attempt") || !strings.Contains(second, again) {
+			t.Fatalf("%s: the second request does not say why it is asked:\n%s", tc.name, second)
+		}
+		if len(logs.events("lyrics_wrong_language_retry"))+len(logs.events("lyrics_repeats_retry")) != 0 {
+			t.Fatalf("%s: the second sheet was itself asked for again", tc.name)
+		}
+	}
+
+	// An English song from smoothbrain is held to the worn words the
+	// same way; scribe holds its own English lines to them, section by
+	// section, and is not checked a second time.
+	f := &langFake{
+		sheets: []string{"[Verse]\nCold anchors in the water\n\n[Chorus]\nThe water holds the anchor", "[Verse]\nA lighthouse over the reef\n\n[Chorus]\nThe lighthouse turns"},
+		names:  []string{`{"title":"Lighthouse","subtitle":"nu-metal"}`},
+	}
+	b := langBuilder(t, f, &logSink{})
+	s := wordsmithSession()
+	for i := 0; i < 5; i++ {
+		b.SeedImagery("en", harborSheet(i, "anchor"))
+	}
+	if wrote := b.StockLyricsRound(context.Background(), s, 1, nil); wrote != 1 || f.lyric.Load() != 2 {
+		t.Fatalf("smoothbrain in English: wrote %d sheets in %d calls", wrote, f.lyric.Load())
+	}
+	if got := shelfTexts(b, s); len(got) != 1 || !strings.Contains(got[0], "lighthouse") {
+		t.Fatalf("smoothbrain in English sings:\n%s", strings.Join(got, "\n"))
+	}
+	req := LyricsRequest{AvoidWords: []string{"cold", "anchor", "water"}}
+	if worn := b.wornInSheet(&Scribe{}, req, f.sheets[0]); len(worn) != 0 {
+		t.Fatalf("scribe's English sheet was checked again: %v", worn)
+	}
+	if worn := b.wornInSheet(&Smoothbrain{}, req, f.sheets[0]); strings.Join(worn, ",") != "cold,anchor,water" {
+		t.Fatalf("worn words in the sheet = %v", worn)
 	}
 }

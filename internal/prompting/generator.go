@@ -61,6 +61,10 @@ type LyricsRequest struct {
 	// (see imagery.go): a song built on them again is the same song
 	// again, so the writer is told to build this one on something else.
 	AvoidWords []string
+	// Overused lists the AvoidWords the previous answer was built on
+	// all the same. It marks a request asked again because of them:
+	// the generator says so, and names the words.
+	Overused []string
 	// Strict marks a request asked again because the previous answer
 	// came back in English: the generator names the language plainly
 	// and forbids English lines (see strictLanguageRule).
@@ -96,12 +100,18 @@ func (r LyricsRequest) background() string {
 }
 
 // wornWordsNote is the line that hands a writer the words to stay off,
-// or "" when there are none.
+// or "" when there are none. A request asked again because the last
+// answer was built on them says that too.
 func (r LyricsRequest) wornWordsNote() string {
 	if len(r.AvoidWords) == 0 {
 		return ""
 	}
-	return "Words worn out by recent songs, do not build this song on them: " + strings.Join(r.AvoidWords, ", ")
+	note := "Words worn out by recent songs, do not build this song on them: " + strings.Join(r.AvoidWords, ", ")
+	if len(r.Overused) > 0 {
+		note += "\nThe previous attempt was thrown away for leaning on: " + strings.Join(r.Overused, ", ") +
+			". Write a different song, with other words and other images in their place."
+	}
+	return note
 }
 
 // strictLanguageRule is added to a non-English lyric request asked
@@ -156,6 +166,13 @@ type LyricsGenerator interface {
 	Timeout() time.Duration
 	// Generate returns structure-tagged lyrics for the request.
 	Generate(ctx context.Context, llm LLM, req LyricsRequest) (string, error)
+}
+
+// wornKeeper is a generator that keeps the worn words (AvoidWords) out
+// of its own lines for some requests. The builder checks the finished
+// sheet of every other request against them itself (see writeSheet).
+type wornKeeper interface {
+	keepsWornOut(req LyricsRequest) bool
 }
 
 // DefaultGeneratorName is used when neither the session nor the

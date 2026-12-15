@@ -148,9 +148,16 @@ started (or reused) as needed.`,
 // for a song in another language - is printed to out among the
 // export's progress lines; nothing else would show it, the log being
 // a file.
+//
+// An export may run while the radio plays, so it does not share the
+// radio's premise pools: it reads what the radio's songs were about,
+// to write its own about something else, and takes no premise from
+// the file and writes nothing to it.
 func (a *app) exportBuilder(ctx context.Context, noLLM bool, out io.Writer) *prompting.Builder {
-	b := a.buildBuilder(ctx, noLLM)
+	b := a.newBuilder(noLLM)
+	b.ReadPremiseFile(a.premiseFile())
 	b.SetNotify(func(text string) { fmt.Fprintln(out, text) })
+	b.ProbeAsync(ctx)
 	return b
 }
 

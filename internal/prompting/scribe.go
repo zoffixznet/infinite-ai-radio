@@ -48,6 +48,12 @@ func (*Scribe) Blurb() string {
 // previous track's.
 func (*Scribe) Timeout() time.Duration { return 5 * time.Minute }
 
+// keepsWornOut implements wornKeeper: an English song is planned and
+// written section by section, each held to the worn words in turn. A
+// song in any other language is written in one pass, and nothing here
+// looks at what comes back.
+func (*Scribe) keepsWornOut(req LyricsRequest) bool { return req.English() }
+
 // scribeBrief is the concept the planning call produces: the topic
 // pinned down to concrete, singable material.
 type scribeBrief struct {

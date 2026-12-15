@@ -43,6 +43,31 @@ type fakeOllama struct {
 	premiseCalls atomic.Int32
 	premiseMu    sync.Mutex
 	premiseAsks  []string
+	// kinds lists the calls in the order they arrived ("angles",
+	// "premises", "fill"), and fillAsks keeps what each fill that is
+	// not a naming call was asked.
+	kinds    []string
+	fillAsks []string
+	// failNow, once set, fails every fill from then on.
+	failNow atomic.Bool
+}
+
+// order returns the calls so far, in the order they arrived.
+func (f *fakeOllama) order() []string {
+	f.premiseMu.Lock()
+	defer f.premiseMu.Unlock()
+	return append([]string(nil), f.kinds...)
+}
+
+// asked returns what fill n (from 0) that is not a naming call was
+// asked.
+func (f *fakeOllama) asked(n int) string {
+	f.premiseMu.Lock()
+	defer f.premiseMu.Unlock()
+	if n >= len(f.fillAsks) {
+		return ""
+	}
+	return f.fillAsks[n]
 }
 
 // isPremiseCall tells the calls that write song premises (and the
@@ -84,6 +109,18 @@ func (f *fakeOllama) server(t *testing.T) *httptest.Server {
 		}
 		if len(req.Messages) > 1 {
 			premises, angles := isPremiseCall(req.Messages[0].Content)
+			kind := "fill"
+			if premises {
+				kind = "premises"
+			} else if angles {
+				kind = "angles"
+			}
+			f.premiseMu.Lock()
+			f.kinds = append(f.kinds, kind)
+			if kind == "fill" && len(req.Format) == 0 {
+				f.fillAsks = append(f.fillAsks, req.Messages[1].Content)
+			}
+			f.premiseMu.Unlock()
 			if premises || angles {
 				reply := `{"angles":[]}`
 				if angles && f.angles != "" {
@@ -116,7 +153,7 @@ func (f *fakeOllama) server(t *testing.T) *httptest.Server {
 			http.Error(w, "boom", http.StatusInternalServerError)
 			return
 		}
-		if f.failFills || (f.maxFills > 0 && f.fills.Load() > f.maxFills) {
+		if f.failFills || f.failNow.Load() || (f.maxFills > 0 && f.fills.Load() > f.maxFills) {
 			http.Error(w, "boom", http.StatusInternalServerError)
 			return
 		}
@@ -588,5 +625,107 @@ func TestVocalSessionsIgnoreTheInstrumentalShelf(t *testing.T) {
 	}
 	if n := b.StockInstrumentalCaptions(context.Background(), s, 2, nil); n != 0 {
 		t.Fatalf("wrote %d instrumental descriptions for a vocal session", n)
+	}
+}
+
+// A song asked for with no sheet on the shelf has its words written in
+// the background, and that write is like any other: from a premise of
+// its own, told the worn words, the premise recorded with the sheet -
+// and given back when the write fails.
+func TestTheBackgroundFillWritesFromAPremise(t *testing.T) {
+	f := &fakeOllama{
+		reply:  "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
+		angles: anglesJSON(premiseAnglesPerCall),
+		premises: func(n int) string {
+			return premiseBatchJSON(n*100, n*100+1, n*100+2, n*100+3, n*100+4, n*100+5, n*100+6, n*100+7)
+		},
+	}
+	srv := f.server(t)
+	defer srv.Close()
+	b := probedBuilder(t, srv)
+	s := wordsmithSession()
+	s.LyricsTheme = nuMetal.Theme
+	r := Render(s)
+	src := b.premiseSource(s, r)
+	key := b.lyricsKey(b.generatorFor(s), s, r)
+	for i := 0; i < 5; i++ {
+		b.SeedImagery("en", harborSheet(i, "anchor"))
+	}
+	idle := func(sheets int) func() bool {
+		return func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return !b.pending[key] && len(b.lyrReady[key]) == sheets
+		}
+	}
+
+	// Nothing is on the shelf: the song goes without, and the write
+	// starts behind it.
+	if spec := b.BuildSpec(context.Background(), s, 150); spec.Lyrics != "" || spec.Premise != "" {
+		t.Fatalf("a song with no sheet was given words: %q", firstLine(spec.Lyrics))
+	}
+	waitCond(t, "the background sheet", idle(1))
+	ask := f.asked(0)
+	if !strings.Contains(ask, "Lyrics theme: "+testPremiseText(100)) || !strings.Contains(ask, "Album theme: "+nuMetal.Theme) {
+		t.Fatalf("the background sheet was not written from a premise:\n%s", ask)
+	}
+	if !strings.Contains(ask, "Words worn out by recent songs, do not build this song on them: anchor, cold, water") {
+		t.Fatalf("the background sheet was not told the worn words:\n%s", ask)
+	}
+	if have, _ := b.premises.status(src.key()); have != premiseBatchCrowded-1 && have != premiseBatch-1 {
+		t.Fatalf("pool holds %d premises after one background sheet", have)
+	}
+	before, _ := b.premises.status(src.key())
+
+	// The next song takes that sheet, premise and all, and the write
+	// that starts behind it fails: its premise is back in the pool, the
+	// next one to be handed out.
+	f.failNow.Store(true)
+	fills := f.fills.Load()
+	if spec := b.BuildSpec(context.Background(), s, 150); spec.Premise != testPremiseText(100) || spec.Lyrics == "" {
+		t.Fatalf("the song's premise is %q", firstLine(spec.Premise))
+	}
+	waitCond(t, "the failed background write", func() bool { return f.fills.Load() > fills && idle(0)() })
+	if have, _ := b.premises.status(src.key()); have != before {
+		t.Fatalf("pool holds %d premises after a failed background write, want %d", have, before)
+	}
+	if next, _ := b.premises.take(src.key()); next.Text != testPremiseText(101) {
+		t.Fatalf("the next premise is %q, want the failed write's", next.Summary)
+	}
+}
+
+// A background sheet that is dropped does not lose its premise either:
+// it waits at the back of the pool.
+func TestADroppedBackgroundSheetKeepsItsPremise(t *testing.T) {
+	f := &fakeOllama{
+		reply:  loopedSheet,
+		angles: anglesJSON(premiseAnglesPerCall),
+		premises: func(n int) string {
+			return premiseBatchJSON(n*100, n*100+1, n*100+2, n*100+3, n*100+4, n*100+5, n*100+6, n*100+7)
+		},
+	}
+	srv := f.server(t)
+	defer srv.Close()
+	b := probedBuilder(t, srv)
+	s := wordsmithSession()
+	s.LyricsTheme = nuMetal.Theme
+	r := Render(s)
+	src := b.premiseSource(s, r)
+	key := b.lyricsKey(b.generatorFor(s), s, r)
+
+	b.BuildSpec(context.Background(), s, 150)
+	waitCond(t, "the dropped background sheet", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return !b.pending[key] && f.fills.Load() >= 1+maxRepeatRetries
+	})
+	b.premises.mu.Lock()
+	unused := append([]Premise(nil), b.premises.pools[src.key()].Unused...)
+	b.premises.mu.Unlock()
+	if len(unused) != premiseBatch || unused[0].Text != testPremiseText(101) {
+		t.Fatalf("pool holds %d premises, first %q", len(unused), unused[0].Summary)
+	}
+	if last := unused[len(unused)-1]; last.Text != testPremiseText(100) || last.Drops != 1 {
+		t.Fatalf("the dropped sheet's premise is not at the back of the pool: %+v", last)
 	}
 }

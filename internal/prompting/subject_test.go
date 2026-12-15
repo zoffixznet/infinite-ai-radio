@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -237,11 +238,21 @@ func TestAPlanLeaningOnWornWordsIsAskedForAgain(t *testing.T) {
 	req := ferryRequest()
 	req.AvoidWords = []string{"chains", "fire", "burn"}
 
+	// The writer logs to the default logger.
+	logs := &logSink{}
+	prev := slog.Default()
+	slog.SetDefault(sinkLogger(logs))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
 	// Two worn words in the first plan: asked again, and the fresh
 	// plan is taken.
 	got := (&Scribe{}).brief(context.Background(), serve(plan("chain", "fire", "rope", "dock"), plan("rope", "dock", "engine")), req)
 	if len(asks) != 2 || strings.Join(got.Nouns, ",") != "rope,dock,engine" {
 		t.Fatalf("after %d asks the plan is %v", len(asks), got.Nouns)
+	}
+	// The log says a plan was asked for again, and over which words.
+	if worn := logs.events("scribe_brief_worn"); len(worn) != 1 || worn[0]["words"] != "chains, fire" {
+		t.Fatalf("scribe_brief_worn = %v", worn)
 	}
 	if !strings.Contains(asks[0], "Words worn out by recent songs, do not build this song on them: chains, fire, burn") {
 		t.Errorf("the planner was not told the worn words:\n%s", asks[0])

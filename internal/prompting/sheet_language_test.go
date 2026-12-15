@@ -46,7 +46,39 @@ And I will rise above it all
 We are the flame, we are the light
 We break the chains and win the fight`
 
+// moreTagalogSheets are Tagalog sheets that share no word of any
+// weight with tagalogSheet or with each other, for a writer whose
+// songs are not all the same song.
+var moreTagalogSheets = []string{
+	`[Verse 1]
+Tumatakbo kami patungo sa dagat
+Dala ang pangarap na matagal nang tulog
+
+[Chorus]
+Sumisigaw ang alon, gising na
+Bukas ay atin, walang takot`,
+	`[Verse 1]
+Umaawit si lola tuwing tanghali
+Amoy kape, tinapay, lumang bahay
+
+[Chorus]
+Kwento niya'y baon namin palagi
+Ngiti niyang tahimik, yaman namin`,
+	`[Verse 1]
+Lumilipad ang saranggola sa bukid
+Tawanan ng magkakapatid, init ng araw
+
+[Chorus]
+Hinahabol namin ang hangin
+Malaya, masaya, pawisan`,
+}
+
 func TestTagalogWithSomeEnglishPasses(t *testing.T) {
+	for i, sheet := range moreTagalogSheets {
+		if r := readSheet(sheet); r.readsAsEnglish() {
+			t.Fatalf("Tagalog sheet %d read as English: %+v", i, r)
+		}
+	}
 	if r := readSheet(tagalogSheet); r.readsAsEnglish() {
 		t.Fatalf("a Taglish sheet read as English: %+v", r)
 	}
@@ -331,14 +363,16 @@ func TestTitleFromOwnLine(t *testing.T) {
 // its own script: lyric sheets, song names, and the descriptions in
 // between. It records the instructions the lyric calls carried.
 type langFake struct {
-	mu      sync.Mutex
-	sheets  []string // lyric replies in order; the last repeats
-	names   []string // name replies (JSON) in order; the last repeats
-	systems []string // system prompts of the lyric calls
-	users   []string // user prompts of the lyric calls
-	nameSys []string // system prompts of the naming calls
-	lyric   atomic.Int32
-	naming  atomic.Int32
+	mu     sync.Mutex
+	sheets []string // lyric replies in order; the last repeats
+	// sheetFor, when set, answers a lyric call from what it was asked.
+	sheetFor func(user string) string
+	names    []string // name replies (JSON) in order; the last repeats
+	systems  []string // system prompts of the lyric calls
+	users    []string // user prompts of the lyric calls
+	nameSys  []string // system prompts of the naming calls
+	lyric    atomic.Int32
+	naming   atomic.Int32
 }
 
 func (f *langFake) server(t *testing.T) *httptest.Server {
@@ -379,7 +413,12 @@ func (f *langFake) server(t *testing.T) *httptest.Server {
 			case strings.Contains(system, "song lyrics"):
 				f.systems = append(f.systems, system)
 				f.users = append(f.users, user)
-				reply = pick(f.sheets, f.lyric.Add(1)-1)
+				n := f.lyric.Add(1) - 1
+				if f.sheetFor != nil {
+					reply = f.sheetFor(user)
+				} else {
+					reply = pick(f.sheets, n)
+				}
 			case strings.Contains(system, "describe songs"):
 				reply = "A driving track with heavy guitars and a shouted hook."
 			}
@@ -1044,8 +1083,10 @@ func TestAGoodSheetEndsTheCountOfDrops(t *testing.T) {
 // round.
 func TestAnExportAsksAgainForADroppedSheet(t *testing.T) {
 	e := englishSheet
-	// A drop, a good sheet, a drop, then good sheets for good.
-	sheets := []string{e, e, e, tagalogSheet, e, e, e, tagalogSheet}
+	// A drop, a good sheet, a drop, then good sheets for good, each a
+	// song of its own: the same sheet four times over would be asked
+	// for again on other grounds.
+	sheets := append([]string{e, e, e, tagalogSheet, e, e, e}, moreTagalogSheets...)
 
 	var logs logSink
 	f := &langFake{sheets: sheets, names: []string{tagalogName}}

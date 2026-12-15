@@ -112,9 +112,26 @@ func (a *app) buildEngine(ctx context.Context, dormant bool) (engine.Engine, *ac
 	}
 }
 
-// buildBuilder wires the prompt builder. Ollama usability is probed in
-// the background; nothing ever waits for it.
+// buildBuilder wires the radio's prompt builder. Ollama usability is
+// probed in the background; nothing ever waits for it.
 func (a *app) buildBuilder(ctx context.Context, noLLM bool) *prompting.Builder {
+	b := a.newBuilder(noLLM)
+	// Each theme's song premises are kept beside the songbook, so a
+	// restart finds them where it left them.
+	b.SetPremiseFile(a.premiseFile())
+	b.ProbeAsync(ctx)
+	return b
+}
+
+// premiseFile is where the radio keeps each theme's song premises.
+func (a *app) premiseFile() string {
+	return filepath.Join(a.paths.DataDir, "premises.json")
+}
+
+// newBuilder is a prompt builder with the configured writer, generator
+// and languages, not yet probing its helper and with nowhere to keep
+// its song premises.
+func (a *app) newBuilder(noLLM bool) *prompting.Builder {
 	var oll *prompting.Ollama
 	if a.cfg.Ollama.Enabled && !noLLM {
 		oll = prompting.NewOllama(a.cfg.Ollama.URL, a.cfg.Ollama.Model, a.cfg.Ollama.GPULayers)
@@ -133,11 +150,17 @@ func (a *app) buildBuilder(ctx context.Context, noLLM bool) *prompting.Builder {
 		}
 	}
 	b.SetLanguages(a.cfg.VocalLanguages)
-	// Each theme's song premises are kept beside the songbook, so a
-	// restart finds them where it left them.
-	b.SetPremiseFile(filepath.Join(a.paths.DataDir, "premises.json"))
-	b.ProbeAsync(ctx)
 	return b
+}
+
+// openSongbook opens the record of what the radio has made, and tells
+// the lyric writer what its most recent songs were made of: the writer
+// steers each song away from the words the last ones wore out, and the
+// book is how it knows them after a restart.
+func (a *app) openSongbook(b *prompting.Builder) *songbook.Book {
+	book := songbook.Open(filepath.Join(a.paths.DataDir, "songbook.jsonl"), a.log)
+	rememberRecentSongs(b, book)
+	return book
 }
 
 // rememberRecentSongs tells the lyric writer what the book's most

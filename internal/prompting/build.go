@@ -557,8 +557,17 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 	defer func() { b.reportDrops(dropped, wrote) }()
 	// Every sheet is written from a premise of its own, so the pool is
 	// topped up first: one unused premise per sheet the round is short.
+	// A round of one sheet is the opener - the song the listener is
+	// waiting for - and is not held for a full batch of premises: it
+	// gets a small one, quickly, or one of the theme's facets.
 	src := b.premiseSource(s, r)
-	b.stockPremises(ctx, src, need, func() bool { return stop != nil && stop(wrote) })
+	stopped := func() bool { return stop != nil && stop(wrote) }
+	opener := need == 1
+	if opener {
+		b.stockOpenerPremise(ctx, src, stopped)
+	} else {
+		b.stockPremises(ctx, src, need, stopped)
+	}
 	for ctx.Err() == nil && b.helperUsable() && (stop == nil || !stop(wrote)) {
 		lang := b.chooseLanguage(s, r)
 		b.mu.Lock()
@@ -596,7 +605,9 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 		}
 		// A round deeper than the pool runs it dry part-way: it is
 		// topped up again here, and is left alone when it is stocked.
-		b.stockPremises(ctx, src, 1, func() bool { return stop != nil && stop(wrote) })
+		if !opener {
+			b.stockPremises(ctx, src, 1, stopped)
+		}
 		premise := b.takePremise(src)
 		req := LyricsRequest{
 			Style:        r.Caption,
@@ -610,11 +621,7 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 		}
 		asked++
 		out, drop, err := b.writeSheet(ctx, gen, req)
-		if drop != sheetKept || err != nil || out == "" {
-			// The sheet was not written: its premise goes back to be
-			// the next one's.
-			b.returnPremise(src, premise)
-		}
+		b.settlePremise(src, premise, out, drop, err)
 		if drop == sheetRepeats {
 			// The sheet was one line over and over, twice running. No
 			// song is made from it and the round goes on to the next
@@ -957,9 +964,7 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 			AvoidWords:   b.wornWords(lang),
 		}
 		out, drop, err := b.writeSheet(runCtx, gen, req)
-		if drop != sheetKept || err != nil || out == "" {
-			b.returnPremise(src, premise)
-		}
+		b.settlePremise(src, premise, out, drop, err)
 		if drop != sheetKept {
 			b.mu.Lock()
 			delete(b.pending, key)
@@ -1121,6 +1126,20 @@ func (b *Builder) WrongLanguageWait(s *session.Session) time.Duration {
 	return max(time.Until(b.wrongLanguageLocked(langs).until), 0)
 }
 
+// settlePremise puts a premise back when no song came of it. A sheet
+// that was never written - the call failed, or came back empty - says
+// nothing against its premise, which is the next one handed out. A
+// sheet written and dropped may have been set off by it: that premise
+// waits behind the others, and is not kept past its second drop.
+func (b *Builder) settlePremise(src premiseSource, premise Premise, out string, drop sheetDrop, err error) {
+	switch {
+	case drop != sheetKept:
+		b.premiseDropped(src, premise)
+	case err != nil || out == "":
+		b.returnPremise(src, premise)
+	}
+}
+
 // sheetDrop says why writeSheet returned no sheet.
 type sheetDrop int
 
@@ -1145,11 +1164,20 @@ const (
 // with the language restated and English lines forbidden; one still in
 // English is dropped.
 //
+// A sheet built on the words the recent songs wore out (see
+// maxWornInSheet) is asked for once more, and of the two the one that
+// uses fewer of them is sung. This is for the writers that write a
+// sheet in one pass; one that keeps those words out of its own lines
+// (see wornKeeper) is not checked again.
+//
 // A dropped sheet comes back as an empty out and the reason in drop.
 // Each call gets the generator's own time budget.
 func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req LyricsRequest) (out string, drop sheetDrop, err error) {
 	check := checksLanguage(req)
 	languageAsks, repeatAsks := 0, 0
+	// held is a sheet good enough to sing, kept while a better one is
+	// asked for; heldWorn the worn words it uses.
+	held, heldWorn := "", []string(nil)
 	for {
 		callCtx, cancel := context.WithTimeout(ctx, gen.Timeout())
 		out, err = gen.Generate(callCtx, b.ollama, req)
@@ -1157,6 +1185,9 @@ func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req Lyric
 		out = strings.TrimSpace(out)
 		if len(out) > maxLyricsBytes {
 			out = out[:maxLyricsBytes]
+		}
+		if held != "" {
+			return b.fresherSheet(gen, req, held, heldWorn, out, err), sheetKept, nil
 		}
 		if err != nil || out == "" {
 			return out, sheetKept, err
@@ -1179,12 +1210,21 @@ func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req Lyric
 				append([]any{"event", "lyrics_repeats_trimmed"}, attrs...)...)
 			out = trim.Text
 		}
-		if !check {
-			return out, sheetKept, nil
+		reading := sheetReading{}
+		if check {
+			reading = readSheet(out)
 		}
-		reading := readSheet(out)
-		if !reading.readsAsEnglish() {
-			return out, sheetKept, nil
+		if !check || !reading.readsAsEnglish() {
+			worn := b.wornInSheet(gen, req, out)
+			if len(worn) < maxWornInSheet {
+				return out, sheetKept, nil
+			}
+			held, heldWorn = out, worn
+			req.Overused = worn
+			b.log.Info("lyric sheet leans on words the recent songs wore out; asking again",
+				"event", "lyrics_worn_retry", "generator", gen.Name(), "language", req.WriteIn(),
+				"model", b.ollama.Model(), "words", strings.Join(worn, ", "))
+			continue
 		}
 		if languageAsks >= maxLanguageRetries {
 			b.log.Info("lyric sheet dropped: it came back in English", "event", "lyrics_wrong_language",
@@ -1198,6 +1238,73 @@ func (b *Builder) writeSheet(ctx context.Context, gen LyricsGenerator, req Lyric
 			"english_confidence", reading.Confidence, "english_lines", reading.lineShare())
 		req.Strict = true
 	}
+}
+
+// maxWornInSheet is how many of the words the recent songs wore out
+// make a finished sheet one that leans on them. A sheet is some sixty
+// words to the plan's dozen, so it takes one more than a plan does
+// (maxWornInPlan): half of the longest list the writer is ever handed.
+const maxWornInSheet = 3
+
+// wornInSheet lists the worn words of req that a finished sheet uses,
+// for the writers nothing else holds to them. None while the music
+// engine has the card: the writer is on the processor then, and a
+// second sheet would cost a song its words altogether.
+func (b *Builder) wornInSheet(gen LyricsGenerator, req LyricsRequest, lyrics string) []string {
+	if len(req.AvoidWords) == 0 || b.engineBusyNow() {
+		return nil
+	}
+	if k, ok := gen.(wornKeeper); ok && k.keepsWornOut(req) {
+		return nil
+	}
+	english := req.English()
+	have := sheetImagery(english, lyrics)
+	var out []string
+	for _, w := range req.AvoidWords {
+		key := strings.ToLower(w)
+		if english {
+			key = wordStem(w)
+		}
+		if _, ok := have[key]; ok {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// fresherSheet chooses between a sheet that leaned on worn words
+// (held) and the one asked for in its place (again, with the error its
+// call returned). The second is sung only when it is a song in its own
+// right - written, not a loop, in the right language - and uses fewer
+// of the worn words; otherwise the first is, which was good enough to
+// sing before anything better was asked for.
+func (b *Builder) fresherSheet(gen LyricsGenerator, req LyricsRequest, held string, heldWorn []string, again string, err error) string {
+	attrs := []any{"event", "lyrics_worn_kept", "generator", gen.Name(), "language", req.WriteIn(),
+		"model", b.ollama.Model(), "worn_first", len(heldWorn)}
+	usable := err == nil && again != ""
+	trim := repeatTrim{}
+	if usable {
+		trim = trimRepeats(again)
+		usable = !trim.degenerate() && !(checksLanguage(req) && readSheet(trim.Text).readsAsEnglish())
+		again = trim.Text
+	}
+	if !usable {
+		b.log.Info("the second lyric sheet was no song; singing the first", append(attrs, "kept", "first")...)
+		return held
+	}
+	worn := b.wornInSheet(gen, req, again)
+	attrs = append(attrs, "worn_second", len(worn))
+	if len(worn) < len(heldWorn) {
+		b.log.Info("the second lyric sheet leans less on worn words; singing it", append(attrs, "kept", "second")...)
+		if trim.trimmed() {
+			b.log.Info("runaway repeats trimmed from a lyric sheet", "event", "lyrics_repeats_trimmed",
+				"generator", gen.Name(), "language", req.WriteIn(), "model", b.ollama.Model(),
+				"words_cut", trim.WordsCut, "lines_cut", trim.LinesCut, "longest_run", trim.LongestRun)
+		}
+		return again
+	}
+	b.log.Info("the second lyric sheet leans on worn words as much; singing the first", append(attrs, "kept", "first")...)
+	return held
 }
 
 // noteWrongLanguage counts a sheet dropped for coming back in English
