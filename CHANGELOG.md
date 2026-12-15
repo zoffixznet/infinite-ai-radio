@@ -6,6 +6,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-15
+
 ### Added
 
 - Every song gets a subject of its own. A session's theme is first
@@ -848,7 +850,8 @@ First public release. Everything below is what you get on day one.
 - Published as a static Linux binary for amd64 and arm64, with every
   asset embedded.
 
-[Unreleased]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.10...HEAD
+[Unreleased]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.10...v2.2.0
 [2.1.10]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.9...v2.1.10
 [2.1.9]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.8...v2.1.9
 [2.1.8]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.7...v2.1.8
