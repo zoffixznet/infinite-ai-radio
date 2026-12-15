@@ -98,6 +98,9 @@ type Builder struct {
 	// premises holds each theme's song premises: the subject every
 	// sheet is written from (see premise.go).
 	premises *premiseStore
+	// imagery remembers what the recent sheets were made of, so the
+	// next one is built on something else (see imagery.go).
+	imagery *imagery
 }
 
 // maxOllamaFailures is how many consecutive failed helper calls rest the
@@ -149,6 +152,7 @@ func NewBuilder(ollama *Ollama, log *slog.Logger) *Builder {
 		lyrHooks:    map[string][]string{},
 		runCtx:      context.Background(),
 		premises:    newPremiseStore(log),
+		imagery:     newImagery(),
 	}
 }
 
@@ -599,6 +603,7 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 			Language:     lang.Code,
 			LanguageName: lang.Name,
 			AvoidHooks:   hooks,
+			AvoidWords:   b.wornWords(lang),
 		}
 		asked++
 		out, wrongLanguage, err := b.writeSheet(ctx, gen, req)
@@ -631,6 +636,7 @@ func (b *Builder) stockLyrics(ctx context.Context, s *session.Session, want int,
 		}
 		b.noteSuccess()
 		b.noteAccepted(langs, checksLanguage(req))
+		b.noteSheet(lang, out)
 		inARow = 0
 		st := StockedLyrics{Lang: lang, Text: out, Premise: premise.Text}
 		// The model is warm from the lyric write: describe the song and
@@ -934,6 +940,7 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 			Language:     lang.Code,
 			LanguageName: lang.Name,
 			AvoidHooks:   hooks,
+			AvoidWords:   b.wornWords(lang),
 		}
 		out, wrongLanguage, err := b.writeSheet(runCtx, gen, req)
 		if wrongLanguage || err != nil || out == "" {
@@ -987,6 +994,7 @@ func (b *Builder) fillLyricsAsync(key string, gen LyricsGenerator, s *session.Se
 		}
 		b.noteSuccess()
 		b.noteAccepted(langs, checksLanguage(req))
+		b.noteSheet(lang, out)
 		lines, words := 0, 0
 		for _, l := range strings.Split(out, "\n") {
 			l = strings.TrimSpace(l)

@@ -111,6 +111,9 @@ func runPlay(pf playFlags) error {
 	// audio here, so a copy a phone still holds can be saved after the
 	// buffer, a steer or a restart has let the file go.
 	orch.Songbook = songbook.Open(filepath.Join(a.paths.DataDir, "songbook.jsonl"), a.log)
+	// The lyric writer steers each song away from the words the last
+	// ones wore out; the book is how it knows them after a restart.
+	rememberRecentSongs(builder, orch.Songbook)
 	// The build, beside the paths: a rebuild clears the buffer and
 	// reloads the page, and this is the string to check the phone's
 	// settings against when something looks like it came from the

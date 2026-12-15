@@ -20,6 +20,7 @@ import (
 	"iar/internal/prompting"
 	"iar/internal/remote"
 	"iar/internal/session"
+	"iar/internal/songbook"
 	"iar/internal/state"
 )
 
@@ -137,6 +138,14 @@ func (a *app) buildBuilder(ctx context.Context, noLLM bool) *prompting.Builder {
 	b.SetPremiseFile(filepath.Join(a.paths.DataDir, "premises.json"))
 	b.ProbeAsync(ctx)
 	return b
+}
+
+// rememberRecentSongs tells the lyric writer what the book's most
+// recent songs were made of, oldest first.
+func rememberRecentSongs(b *prompting.Builder, book *songbook.Book) {
+	for _, s := range book.Recent(prompting.ImagerySeedSongs) {
+		b.SeedImagery(s.Language, s.Lyrics)
+	}
 }
 
 // initialSession picks the starting session from flags.

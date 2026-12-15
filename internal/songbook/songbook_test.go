@@ -194,3 +194,34 @@ func TestASongKeepsItsPremise(t *testing.T) {
 		}
 	}
 }
+
+// The most recent songs come back oldest first, however many are
+// asked for: the lyric writer reads them at start to know what the
+// songs before it were made of.
+func TestRecentSongsOldestFirst(t *testing.T) {
+	b := Open("", nil)
+	if got := b.Recent(5); len(got) != 0 {
+		t.Fatalf("an empty book has %d recent songs", len(got))
+	}
+	for _, id := range []string{"t-1", "t-2", "t-3", "t-4"} {
+		if err := b.Record(song(id, "hash-"+id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := func(songs []Song) string {
+		var out []string
+		for _, s := range songs {
+			out = append(out, s.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := ids(b.Recent(2)); got != "t-3,t-4" {
+		t.Fatalf("the two most recent songs = %s", got)
+	}
+	if got := ids(b.Recent(10)); got != "t-1,t-2,t-3,t-4" {
+		t.Fatalf("asked for more than the book holds = %s", got)
+	}
+	if got := b.Recent(0); len(got) != 0 {
+		t.Fatalf("asked for none, got %d", len(got))
+	}
+}

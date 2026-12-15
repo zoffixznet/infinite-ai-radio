@@ -138,7 +138,7 @@ func (s *Scribe) Generate(ctx context.Context, llm LLM, req LyricsRequest) (stri
 	verses := clampVerses(brief.Verses)
 	form := scribeFormFromPlan(verses, brief.Bridge)
 
-	topic := req.Theme
+	topic := req.subjectLine()
 	if topic == "" {
 		topic = "a scene matching the mood of the music"
 	}
@@ -335,16 +335,25 @@ func pickRhymeSeed(pool []string, usedNuclei, usedEnds map[string]bool) string {
 }
 
 // brief runs the planning call, retrying once, and falls back to a
-// Go-built brief from the raw theme so the pipeline always has
-// something concrete to write from.
+// Go-built brief from the song's subject so the pipeline always has
+// something concrete to write from. The plan is made from the song's
+// own premise: the session's theme is what the premise was written
+// from, and is not shown here again - a plan handed the theme's words
+// builds every song on them.
 func (s *Scribe) brief(ctx context.Context, llm LLM, req LyricsRequest) scribeBrief {
-	topic := req.Theme
+	topic := req.subject()
 	if topic == "" {
 		topic = "no set topic: invent one plain, everyday scene that fits the music's mood, and name it in the hook"
 	}
 	user := "MUSIC STYLE: " + req.Style + "\nSONG TOPIC: " + topic
+	if req.scene() {
+		user += "\n" + sceneVoice
+	}
 	if len(req.AvoidHooks) > 0 {
 		user += "\nHooks already used recently, do not reuse or echo them: " + strings.Join(req.AvoidHooks, " | ")
+	}
+	if note := req.wornWordsNote(); note != "" {
+		user += "\n" + note
 	}
 	// Planning is the one call where thinking earns its keep, but a
 	// thinking model can spend the whole budget reasoning and answer
@@ -387,6 +396,10 @@ func (s *Scribe) brief(ctx context.Context, llm LLM, req LyricsRequest) scribeBr
 		sanitizeBrief(&b)
 		if briefUsable(b, req) || attempt == 1 {
 			return b
+		}
+		if worn := wornInPlan(b, req.AvoidWords); len(worn) >= maxWornInPlan {
+			slog.Default().Info("lyric plan leans on words the recent songs wore out; asking again",
+				"event", "scribe_brief_worn", "words", strings.Join(worn, ", "))
 		}
 	}
 	slog.Default().Info("lyric plan fell back to the standard shape",
@@ -492,9 +505,11 @@ func sanitizeBrief(b *scribeBrief) {
 	b.Images = images
 }
 
-// briefUsable checks the plan grounds the requested theme: enough of
-// the theme's content words survive into the plan, and the hook is a
-// real singable line.
+// briefUsable checks the plan can carry a song: it has things to sing
+// about, its hook is a real singable line, and it is not built on the
+// words the recent songs wore out. It does not ask for the theme's own
+// words: a plan held to them makes every song of a session the same
+// song.
 func briefUsable(b scribeBrief, req LyricsRequest) bool {
 	if len(b.Nouns) < 3 || b.Hook == "" {
 		return false
@@ -508,41 +523,74 @@ func briefUsable(b scribeBrief, req LyricsRequest) bool {
 			return false
 		}
 	}
-	theme := prosody.ContentWords(req.Theme)
-	if len(theme) == 0 {
-		return true
-	}
-	all := strings.Join(b.Nouns, " ") + " " + strings.Join(b.Verbs, " ") + " " +
-		strings.Join(b.Images, " ") + " " + b.Hook + " " + b.Setting + " " + b.Story
-	stems := map[string]bool{}
-	for _, w := range prosody.Words(all) {
-		stems[prosody.Stem(w)] = true
-	}
-	hits := 0
-	for _, w := range theme {
-		if stems[prosody.Stem(w)] {
-			hits++
-		}
-	}
-	return hits*2 >= len(theme)
+	return len(wornInPlan(b, req.AvoidWords)) < maxWornInPlan
 }
 
-// fallbackBrief builds a minimal plan from the theme alone, so a failed
-// planning call still yields grounded, on-topic writing.
+// maxWornInPlan is how many worn words make a plan one that leans on
+// them. One is chance; two is the same song again.
+const maxWornInPlan = 2
+
+// wornInPlan lists the worn words a plan is built on: the ones among
+// its nouns, verbs and images, or in its hook or title.
+func wornInPlan(b scribeBrief, avoid []string) []string {
+	if len(avoid) == 0 {
+		return nil
+	}
+	worn := map[string]string{}
+	for _, w := range avoid {
+		worn[wordStem(w)] = w
+	}
+	text := strings.Join(b.Nouns, " ") + " " + strings.Join(b.Verbs, " ") + " " +
+		strings.Join(b.Images, " ") + " " + b.Hook + " " + b.Title
+	var out []string
+	for _, w := range prosody.Words(text) {
+		if word, ok := worn[wordStem(w)]; ok && !slices.Contains(out, word) {
+			out = append(out, word)
+		}
+	}
+	return out
+}
+
+// wornStems is the lookup for the words a request says are worn out.
+func wornStems(req LyricsRequest) map[string]bool {
+	worn := map[string]bool{}
+	for _, w := range req.AvoidWords {
+		worn[wordStem(w)] = true
+	}
+	return worn
+}
+
+// fallbackBrief builds a minimal plan from the song's subject alone -
+// its premise, or the theme when it has none - so a failed planning
+// call still yields grounded, on-topic writing.
 func fallbackBrief(req LyricsRequest) scribeBrief {
-	words := prosody.ContentWords(req.Theme)
+	subject := req.subject()
 	// The standard shape when no plan exists: two verses and a bridge.
-	b := scribeBrief{Setting: req.Theme, Story: req.Theme, Verses: 2, Bridge: true}
-	for _, w := range words {
-		if prosody.Known(w) && len(b.Nouns) < 8 {
-			b.Nouns = append(b.Nouns, w)
+	b := scribeBrief{Setting: req.subjectLine(), Story: subject, Verses: 2, Bridge: true}
+	// A premise names its person, and a name is nothing to hang a
+	// chorus on; neither is a word the recent songs wore out.
+	worn, names := wornStems(req), properNames(subject)
+	words := contentWordsPlain(subject)
+	for _, everyday := range []bool{true, false} {
+		for _, w := range words {
+			if len(b.Nouns) >= 8 || slices.Contains(b.Nouns, w) || worn[wordStem(w)] || names[w] {
+				continue
+			}
+			if prosody.Known(w) && (!everyday || prosody.Common(w)) {
+				b.Nouns = append(b.Nouns, w)
+			}
+		}
+		if len(b.Nouns) >= 3 {
+			break
 		}
 	}
 	return b
 }
 
 // usableHook returns the brief's hook when it can anchor the chorus:
-// singable length and (when a theme exists) carrying a theme word.
+// singable length, and built from the plan's own material - one of
+// its nouns, verbs or images. A hook from nowhere is not the song the
+// plan describes.
 func (s *Scribe) usableHook(b scribeBrief, req LyricsRequest) string {
 	if b.Hook == "" {
 		return ""
@@ -554,25 +602,31 @@ func (s *Scribe) usableHook(b scribeBrief, req LyricsRequest) string {
 	if e := prosody.EndWord(b.Hook); e == "" || prosody.FunctionWord(e) || !prosody.Known(e) {
 		return ""
 	}
-	theme := prosody.ContentWords(req.Theme)
-	if len(theme) > 0 && !mentionsAny([]string{b.Hook}, theme) && !mentionsAny([]string{b.Hook}, b.Nouns) {
+	material := append(append([]string{}, b.Nouns...), b.Verbs...)
+	material = append(material, prosody.ContentWords(strings.Join(b.Images, " "))...)
+	if len(material) > 0 && !mentionsAny([]string{b.Hook}, material) {
 		return ""
 	}
 	return b.Hook
 }
 
-// topicMentions picks the words a section must ground itself in: theme
-// content words first, then the brief's nouns.
+// topicMentions picks the words a section must ground itself in: the
+// plan's own nouns, the ones the recent songs have not worn out first.
+// The theme's words are not among them - held to those, every chorus
+// of a session mentions the same three words.
 func (s *Scribe) topicMentions(b scribeBrief, req LyricsRequest, n int) []string {
-	words := prosody.ContentWords(req.Theme)
+	worn := wornStems(req)
+	var words, late []string
 	for _, w := range b.Nouns {
-		if len(words) >= n {
-			break
-		}
-		if !slices.Contains(words, w) {
+		switch {
+		case slices.Contains(words, w) || slices.Contains(late, w):
+		case worn[wordStem(w)]:
+			late = append(late, w)
+		default:
 			words = append(words, w)
 		}
 	}
+	words = append(words, late...)
 	if len(words) > n {
 		words = words[:n]
 	}
@@ -829,11 +883,21 @@ other line is fresh (never repeat one sentence over and over).
 Write the lyrics entirely in %s - every sung line, in that language's
 own script. Simple concrete words; stay strictly on the given topic.`, req.WriteIn())
 	system += req.strictLanguage()
-	theme := req.Theme
-	if theme == "" {
-		theme = "matching the mood of the music"
+	topic := req.subject()
+	if topic == "" {
+		topic = "matching the mood of the music"
 	}
-	user := "MUSIC STYLE: " + req.Style + "\nLYRICS TOPIC: " + theme
+	user := "MUSIC STYLE: " + req.Style + "\nLYRICS TOPIC: " + topic
+	if req.scene() {
+		// A premise is always written in English, and a small model
+		// copies an English topic into the song word for word unless
+		// it is told the topic is not the song.
+		user += "\n" + sceneVoice + " The topic is told in English; the song itself is entirely in " +
+			req.WriteIn() + "."
+	}
+	if note := req.wornWordsNote(); note != "" {
+		user += "\n" + note
+	}
 	if req.Strict {
 		user += "\nLANGUAGE: " + req.WriteIn() + " only - no English lines."
 	}

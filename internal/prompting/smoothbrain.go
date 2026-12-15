@@ -33,11 +33,17 @@ func (*Smoothbrain) Timeout() time.Duration { return 90 * time.Second }
 // phase sometimes swallows the whole reply, and this writer's identity
 // is the quick single shot.
 func (*Smoothbrain) Generate(ctx context.Context, llm LLM, req LyricsRequest) (string, error) {
-	theme := req.Theme
+	theme := req.subject()
 	if theme == "" {
 		theme = "matching the mood of the music"
 	}
 	user := "Music style: " + req.Style + "\nLyrics theme: " + theme
+	if req.scene() {
+		user += "\n" + sceneVoice
+	}
+	if note := req.wornWordsNote(); note != "" {
+		user += "\n" + note
+	}
 	if req.Strict {
 		user += "\nLanguage: " + req.WriteIn() + " only - no English lines."
 	}

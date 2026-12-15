@@ -54,10 +54,53 @@ type LyricsRequest struct {
 	// AvoidHooks lists hook lines from recent tracks in the same
 	// steering context, so consecutive songs don't share a chorus.
 	AvoidHooks []string
+	// AvoidWords lists the words the session's recent songs lean on
+	// (see imagery.go): a song built on them again is the same song
+	// again, so the writer is told to build this one on something else.
+	AvoidWords []string
 	// Strict marks a request asked again because the previous answer
 	// came back in English: the generator names the language plainly
 	// and forbids English lines (see strictLanguageRule).
 	Strict bool
+}
+
+// subject is what the song is about, in full: its premise, or the
+// theme itself when it has none. Empty means "match the music's mood".
+func (r LyricsRequest) subject() string {
+	if p := strings.TrimSpace(r.Premise); p != "" {
+		return p
+	}
+	return strings.TrimSpace(r.Theme)
+}
+
+// subjectLine is the subject in one line, for prompts that only need
+// to be reminded of it.
+func (r LyricsRequest) subjectLine() string {
+	if l := strings.TrimSpace(r.PremiseLine); l != "" {
+		return l
+	}
+	return r.subject()
+}
+
+// scene reports whether the subject is a premise paragraph - one
+// moment in one person's life - and not a short theme.
+func (r LyricsRequest) scene() bool {
+	return strings.TrimSpace(r.Premise) != "" && strings.TrimSpace(r.PremiseLine) != ""
+}
+
+// sceneVoice tells a writer how to sing a premise: a premise names a
+// person and tells their moment from outside, and a song about it
+// reads like a report unless it is sung from inside.
+const sceneVoice = "The topic is one moment in one person's life: sing it from inside that moment, " +
+	"in that person's own voice, and leave their name and age out."
+
+// wornWordsNote is the line that hands a writer the words to stay off,
+// or "" when there are none.
+func (r LyricsRequest) wornWordsNote() string {
+	if len(r.AvoidWords) == 0 {
+		return ""
+	}
+	return "Words worn out by recent songs, do not build this song on them: " + strings.Join(r.AvoidWords, ", ")
 }
 
 // strictLanguageRule is added to a non-English lyric request asked

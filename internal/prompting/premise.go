@@ -590,13 +590,47 @@ func contentWordsPlain(text string) []string {
 	return out
 }
 
+// wordStem reduces a word to what its forms share, for telling
+// whether two texts use the same word. It goes one step past the
+// prosody package's stem, which leaves "fire" and "fires" apart
+// ("fire", "fir"): a final e is dropped as well, so fire, fires, fired
+// and firing all meet. That folds a few unrelated words together
+// ("car", "care"), which is harmless when counting what a text is
+// about.
+func wordStem(w string) string {
+	s := prosody.Stem(prosody.Normalize(w))
+	if len(s) >= 4 && strings.HasSuffix(s, "e") {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
 // contentStems is the set of content-word stems of plain English text.
 func contentStems(text string) map[string]bool {
 	out := map[string]bool{}
 	for _, w := range contentWordsPlain(text) {
-		out[prosody.Stem(w)] = true
+		out[wordStem(w)] = true
 	}
 	return out
+}
+
+// properNames finds the names in a premise: capitalised words inside a
+// sentence, and a capitalised opener followed by a comma ("Tomas, 52,
+// pilots ..."). The dictionary knows most first names as ordinary
+// words, so nothing else tells them from things to sing about.
+func properNames(text string) map[string]bool {
+	names := map[string]bool{}
+	start := true
+	for _, tok := range strings.Fields(text) {
+		word := prosody.Normalize(tok)
+		bare := strings.TrimLeft(tok, `"'([`)
+		capital := bare != "" && bare[0] >= 'A' && bare[0] <= 'Z'
+		if capital && word != "" && word != "i" && (!start || strings.HasSuffix(tok, ",")) {
+			names[word] = true
+		}
+		start = strings.ContainsAny(tok[len(tok)-1:], ".!?")
+	}
+	return names
 }
 
 // jaccard is the share of two sets' members that both hold.
@@ -630,7 +664,7 @@ func wornWords(summaries []string) []string {
 	for _, s := range summaries {
 		seen := map[string]bool{}
 		for _, w := range contentWordsPlain(s) {
-			stem := prosody.Stem(w)
+			stem := wordStem(w)
 			if premiseGenericWords[w] || seen[stem] {
 				continue
 			}

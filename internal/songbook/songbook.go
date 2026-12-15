@@ -103,6 +103,23 @@ func (b *Book) Len() int {
 	return len(b.order)
 }
 
+// Recent returns the n most recently recorded songs, oldest first.
+func (b *Book) Recent(n int) []Song {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ids := b.order
+	if n < len(ids) {
+		ids = ids[len(ids)-max(n, 0):]
+	}
+	out := make([]Song, 0, len(ids))
+	for _, id := range ids {
+		if s := b.byID[id]; s != nil {
+			out = append(out, *s)
+		}
+	}
+	return out
+}
+
 // Record remembers a song, replacing anything held under its id.
 func (b *Book) Record(s Song) error {
 	if s.ID == "" {
