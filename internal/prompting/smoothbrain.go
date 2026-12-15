@@ -37,10 +37,11 @@ func (*Smoothbrain) Generate(ctx context.Context, llm LLM, req LyricsRequest) (s
 	if theme == "" {
 		theme = "matching the mood of the music"
 	}
-	user := "Music style: " + req.Style + "\nLyrics theme: " + theme
-	if req.scene() {
-		user += "\n" + sceneVoice
+	user := "Music style: " + req.Style
+	if album := req.background(); album != "" {
+		user += "\nAlbum theme: " + album
 	}
+	user += "\nLyrics theme: " + theme
 	if note := req.wornWordsNote(); note != "" {
 		user += "\n" + note
 	}

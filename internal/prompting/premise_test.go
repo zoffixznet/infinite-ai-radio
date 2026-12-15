@@ -29,15 +29,21 @@ func madeUpWords(seed, n int) string {
 }
 
 // testPremise is one well-formed premise as the model would send it:
-// a summary and four parts of a dozen words each.
+// a summary and three parts of a dozen words each.
 func testPremise(seed int) map[string]string {
 	return map[string]string{
 		"summary": "A " + madeUpWords(seed*10, 5),
-		"person":  madeUpWords(seed*10+1, 12),
-		"place":   madeUpWords(seed*10+2, 12) + ".",
-		"trouble": madeUpWords(seed*10+3, 12),
-		"turn":    madeUpWords(seed*10+4, 12) + "!",
+		"about":   madeUpWords(seed*10+1, 12),
+		"mood":    madeUpWords(seed*10+2, 12) + ".",
+		"dwells":  madeUpWords(seed*10+3, 12) + "!",
 	}
+}
+
+// testPremiseText is the paragraph testPremise(seed) is joined into:
+// its three parts, each ending in a full stop.
+func testPremiseText(seed int) string {
+	p := testPremise(seed)
+	return p["about"] + ". " + p["mood"] + " " + p["dwells"]
 }
 
 // premiseBatchJSON is a reply holding the premises with these seeds.
@@ -54,13 +60,13 @@ func premiseReply(list ...map[string]string) string {
 	return string(raw)
 }
 
-// situationsJSON is a reply holding n starting points.
-func situationsJSON(n int) string {
+// anglesJSON is a reply holding n starting points.
+func anglesJSON(n int) string {
 	var list []string
 	for i := 0; i < n; i++ {
-		list = append(list, fmt.Sprintf("a keeper of lighthouse %d on a rock", i))
+		list = append(list, fmt.Sprintf("the night lighthouse %d went dark", i))
 	}
-	raw, _ := json.Marshal(map[string]any{"situations": list})
+	raw, _ := json.Marshal(map[string]any{"angles": list})
 	return string(raw)
 }
 
@@ -78,9 +84,9 @@ type premiseLLM struct {
 
 func (m *premiseLLM) llm() *fakeLLM {
 	return &fakeLLM{chatWith: func(system, user string, opts ChatOpts) (string, error) {
-		if system == premiseSeedSystem {
+		if system == premiseAngleSystem {
 			m.seedCalls++
-			return situationsJSON(premiseSeedsPerCall), nil
+			return anglesJSON(premiseAnglesPerCall), nil
 		}
 		if system != premiseSystem {
 			return "", fmt.Errorf("unexpected call: %q", system)
@@ -121,7 +127,7 @@ func TestPremisePoolRefillsToOnePerSheet(t *testing.T) {
 	if have, _ := st.status(nuMetal.key()); have < 10 {
 		t.Fatalf("pool holds %d premises, want one per sheet (10)", have)
 	}
-	// One seed call covers both batches: 24 situations, dealt 8 and 8.
+	// One angle call covers both batches: 24 angles, dealt 8 and 8.
 	if m.seedCalls != 1 {
 		t.Fatalf("%d seed calls, want 1", m.seedCalls)
 	}
@@ -129,21 +135,35 @@ func TestPremisePoolRefillsToOnePerSheet(t *testing.T) {
 	if strings.Contains(first, "Already written") {
 		t.Errorf("the first call was given premises to avoid before any existed:\n%s", first)
 	}
-	if !strings.Contains(second, "Already written - do not repeat") ||
+	if !strings.Contains(second, "Already written - take a different angle") ||
 		!strings.Contains(second, "- "+testPremise(100)["summary"]) {
 		t.Errorf("the second call was not told what the first wrote:\n%s", second)
 	}
 	for _, want := range []string{
-		"Theme (the feeling underneath, never named): inner fire, defiance",
+		"Theme: inner fire, defiance",
 		"Music: nu-metal, aggressive, heavy groove",
 		"Write 8 new premises.",
-		"1. a keeper of lighthouse",
-		"8. a keeper of lighthouse",
-		"hard music gets hard stakes, gentle music gets quiet moments",
-		"Do not copy the theme's words (inner, fire, defiance, breaking, chains, proving, wrong)",
+		"about (what this song is about",
+		"mood (the feeling of the song",
+		"dwells (what the song dwells on",
+		"1. the night lighthouse",
+		"8. the night lighthouse",
+		"a bigger, fuller version of the theme seen from its angle",
+		"hard music gets hard feelings, gentle music gets gentle ones",
 	} {
 		if !strings.Contains(first, want) {
 			t.Errorf("the premise request lacks %q:\n%s", want, first)
+		}
+	}
+	// A premise is a fuller take on the theme and no more: the request
+	// sets no rule about who is in the song, where it happens or whose
+	// voice it is in, and neither bans nor demands the theme's words.
+	for _, not := range []string{
+		"person", "first name", " age", "place", "who they are", "never named", "theme's words", "Do not",
+		"voice", "first-person", "narrat", "character", "nobody",
+	} {
+		if strings.Contains(first, not) || strings.Contains(premiseSystem, not) {
+			t.Errorf("the premise request sets a rule about %q:\n%s\n%s", not, premiseSystem, first)
 		}
 	}
 	if o := m.opts[0]; o.Temperature != 1 || o.NumPredict != 200*premiseBatch+200 || o.NumCtx != 8192 ||
@@ -154,20 +174,19 @@ func TestPremisePoolRefillsToOnePerSheet(t *testing.T) {
 	if res := st.stock(context.Background(), m.llm(), nuMetal, 10, premiseBatch, nil); res.Calls != 0 {
 		t.Fatalf("a stocked pool was refilled: %+v", res)
 	}
-	// A premise is the four parts joined, each ending in a full stop.
+	// A premise is the three parts joined, each ending in a full stop.
 	pr, ok := st.take(nuMetal.key())
 	if !ok || pr.Summary != testPremise(100)["summary"] {
 		t.Fatalf("first premise = %+v", pr)
 	}
-	want := testPremise(100)
-	if joined := want["person"] + ". " + want["place"] + " " + want["trouble"] + ". " + want["turn"]; pr.Text != joined {
+	if joined := testPremiseText(100); pr.Text != joined {
 		t.Fatalf("premise text = %q\nwant %q", pr.Text, joined)
 	}
 }
 
 // Code throws away a premise that repeats one already written, that
-// restates the theme in the theme's own words, that is too short or
-// too long, that is missing a part, or that is about making music.
+// only gives the theme back, that is too short or too long, that is
+// missing a part, or that describes the music instead of the song.
 func TestPremisesThatBreakTheRulesAreRejected(t *testing.T) {
 	good := testPremise(1)
 	with := func(change func(p map[string]string)) map[string]string {
@@ -181,13 +200,18 @@ func TestPremisesThatBreakTheRulesAreRejected(t *testing.T) {
 		reason string
 	}{
 		{"a repeat", testPremise(1), "repeats a premise"},
-		{"a missing part", with(func(p map[string]string) { p["turn"] = " " }), "incomplete"},
-		{"too short", with(func(p map[string]string) { p["place"], p["trouble"], p["turn"] = "here", "now", "gone" }), "wrong length"},
-		{"too long", with(func(p map[string]string) { p["turn"] = madeUpWords(77, 120) }), "wrong length"},
-		{"the theme restated", with(func(p map[string]string) { p["trouble"] += " the chains hold and the fire dies" }), "restates the theme"},
-		{"making music", with(func(p map[string]string) { p["place"] += " his band tunes a guitar" }), "is about music"},
-		{"singing", with(func(p map[string]string) { p["turn"] = "She sings her songs to the " + p["turn"] }), "is about music"},
-		{"the genre named", with(func(p map[string]string) { p["place"] += " a nu-metal hum fills the hall" }), "names the genre"},
+		{"a missing part", with(func(p map[string]string) { p["dwells"] = " " }), "incomplete"},
+		{"too short", with(func(p map[string]string) { p["mood"], p["dwells"] = "here", "gone" }), "wrong length"},
+		{"too long", with(func(p map[string]string) { p["dwells"] = madeUpWords(77, 120) }), "wrong length"},
+		{"the theme given back", map[string]string{
+			"summary": "Inner fire and defiance",
+			"about": "Inner fire and defiance, breaking chains and proving them wrong: the inner fire of defiance, " +
+				"breaking every chain and proving them wrong again.",
+			"mood":   "Defiance and fire, chains breaking, proving them all wrong with inner fire.",
+			"dwells": "Breaking chains, inner fire, defiance, proving them wrong.",
+		}, "adds nothing to the theme"},
+		{"the sound described", with(func(p map[string]string) { p["mood"] += " Heavy guitars over a slap bass." }), "describes the sound"},
+		{"the genre named", with(func(p map[string]string) { p["mood"] += " a nu-metal hum fills the hall" }), "names the genre"},
 		{"the same summary", with(func(p map[string]string) { p["summary"] = good["summary"] }), "repeats a summary"},
 	} {
 		st := newPremiseStore(nil)
@@ -205,13 +229,36 @@ func TestPremisesThatBreakTheRulesAreRejected(t *testing.T) {
 			t.Errorf("%s: pool holds %d premises, want only the good one", tc.name, have)
 		}
 	}
-	// One theme word is not the theme restated, and an everyday word
-	// that happens to be a genre is not the genre named.
+	// The theme's own words are welcome in a premise that adds to
+	// them, a song may be about singing, and an everyday word that
+	// happens to be a genre is not the genre named.
 	st := newPremiseStore(nil)
-	one := with(func(p map[string]string) { p["trouble"] += " a fire in the house by the country road" })
+	one := with(func(p map[string]string) {
+		p["dwells"] += " Breaking chains and the inner fire of defiance, a song sung in the house by the country road."
+	})
 	list, _ := parsePremises(premiseReply(one))
 	if reason := st.accept(premiseSource{Theme: nuMetal.Theme, Genres: []string{"country", "house"}}, list[0]); reason != "" {
-		t.Errorf("a premise with one theme word was rejected: %s", reason)
+		t.Errorf("a premise that uses the theme's words was rejected: %s", reason)
+	}
+	// Two premises of one theme are not alike for sharing its words.
+	a := with(func(p map[string]string) {
+		p["about"] = "Inner fire, defiance, breaking chains, proving them wrong. " + p["about"]
+	})
+	b := testPremise(3)
+	b["about"] = "Inner fire, defiance, breaking chains, proving them wrong. " + b["about"]
+	st = newPremiseStore(nil)
+	list, _ = parsePremises(premiseReply(a, b))
+	for _, pr := range list {
+		if reason := st.accept(nuMetal, pr); reason != "" {
+			t.Errorf("a premise was rejected for sharing the theme's words with another: %s", reason)
+		}
+	}
+	// A theme about the instruments makes their names fair.
+	st = newPremiseStore(nil)
+	loud := with(func(p map[string]string) { p["mood"] += " Heavy guitars over a slap bass." })
+	list, _ = parsePremises(premiseReply(loud))
+	if reason := st.accept(premiseSource{Theme: "loud guitars, slap bass and good times"}, list[0]); reason != "" {
+		t.Errorf("a premise about the theme's own guitars was rejected: %s", reason)
 	}
 }
 
@@ -220,9 +267,9 @@ func TestPremisesThatBreakTheRulesAreRejected(t *testing.T) {
 func TestPremiseRefillIsBounded(t *testing.T) {
 	st := newPremiseStore(nil)
 	m := &premiseLLM{reply: func(int) string {
-		// Every premise copies the theme.
+		// Every premise is a line, not a paragraph.
 		p := testPremise(3)
-		p["trouble"] += " breaking chains with inner fire"
+		p["mood"], p["dwells"] = "here", "gone"
 		return premiseReply(p, p, p)
 	}}
 	res := st.stock(context.Background(), m.llm(), nuMetal, 5, premiseBatch, nil)
@@ -286,15 +333,22 @@ func TestWornWordsComeFromTheSummaries(t *testing.T) {
 		t.Errorf("the worn words did not reach the request:\n%s", ask)
 	}
 	// A session without a theme draws its premises from the music.
-	if !strings.Contains(ask, "There is no theme: draw the feeling from the music's mood alone.") ||
-		strings.Contains(ask, "Do not copy the theme's words") || strings.Contains(ask, "Start each premise from") {
+	if !strings.Contains(ask, "There is no theme: the songs follow the mood of the music.") ||
+		strings.Contains(ask, "version of the theme") || strings.Contains(ask, "Start each premise from") {
 		t.Errorf("themeless request:\n%s", ask)
 	}
-	if seed := premiseSeedPrompt(src); !strings.Contains(seed, "would feel the mood of this music") {
-		t.Errorf("themeless seed request: %s", seed)
+	if seed := premiseAnglePrompt(src); !strings.Contains(seed, "List 24 different things a song with this music's mood could be about") {
+		t.Errorf("themeless angle request: %s", seed)
 	}
-	if seed := premiseSeedPrompt(nuMetal); !strings.Contains(seed, "List 24 different situations in which a person would feel the feeling of this theme: inner fire") {
-		t.Errorf("themed seed request: %s", seed)
+	if seed := premiseAnglePrompt(nuMetal); !strings.Contains(seed, "Theme: inner fire") ||
+		!strings.Contains(seed, "List 24 different angles a song could take on this theme") {
+		t.Errorf("themed angle request: %s", seed)
+	}
+	// The theme's own words wear out like any other: a theme about fire
+	// is not eight premises about fire, batch after batch.
+	fires := []string{"The fire that never left", "A fire behind the eyes", "Fire in an empty house", "The last quiet morning"}
+	if worn := wornWords(fires); len(worn) != 1 || worn[0] != "fire" {
+		t.Fatalf("worn words = %v, want [fire]", worn)
 	}
 }
 
@@ -325,8 +379,8 @@ func TestPremisePoolSurvivesARestart(t *testing.T) {
 	if got := again.recentSummaries(nuMetal.key(), premiseRecentShown); len(got) != premiseBatch || got[0] != first.Summary {
 		t.Fatalf("restarted pool remembers %d summaries, first %q", len(got), got)
 	}
-	if n := again.situationCount(nuMetal.key()); n != premiseSeedsPerCall-premiseBatch {
-		t.Fatalf("restarted pool holds %d situations, want the %d not yet used", n, premiseSeedsPerCall-premiseBatch)
+	if n := again.angleCount(nuMetal.key()); n != premiseAnglesPerCall-premiseBatch {
+		t.Fatalf("restarted pool holds %d angles, want the %d not yet used", n, premiseAnglesPerCall-premiseBatch)
 	}
 	// A restarted pool that is full enough is not written again.
 	m2 := &premiseLLM{}
@@ -364,8 +418,8 @@ func TestPremiseStoreIsCapped(t *testing.T) {
 // sheet one of its own, and the premise travels with the song.
 func TestEachSheetIsWrittenFromItsOwnPremise(t *testing.T) {
 	f := &fakeOllama{
-		reply:      "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
-		situations: situationsJSON(premiseSeedsPerCall),
+		reply:  "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
+		angles: anglesJSON(premiseAnglesPerCall),
 		premises: func(n int) string {
 			return premiseBatchJSON(n*100, n*100+1, n*100+2, n*100+3, n*100+4, n*100+5, n*100+6, n*100+7)
 		},
@@ -394,7 +448,7 @@ func TestEachSheetIsWrittenFromItsOwnPremise(t *testing.T) {
 		}
 		seen[spec.Premise] = true
 	}
-	if !seen[testPremise(100)["person"]+". "+testPremise(100)["place"]+" "+testPremise(100)["trouble"]+". "+testPremise(100)["turn"]] {
+	if !seen[testPremiseText(100)] {
 		t.Fatalf("the first batch's first premise was not used: %v", seen)
 	}
 	// One line in the log per refill.
@@ -417,8 +471,8 @@ func TestEachSheetIsWrittenFromItsOwnPremise(t *testing.T) {
 // its later sheets still get premises of their own and not the theme.
 func TestADeepRoundTopsThePoolUpAgain(t *testing.T) {
 	f := &fakeOllama{
-		reply:      "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
-		situations: situationsJSON(premiseSeedsPerCall),
+		reply:  "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
+		angles: anglesJSON(premiseAnglesPerCall),
 		// A model that only ever gets one premise through per call.
 		premises: func(n int) string { return premiseBatchJSON(n * 100) },
 	}
@@ -495,9 +549,9 @@ func TestThemeFacetsStandInWhenNoPremiseCanBeMade(t *testing.T) {
 // A session without a theme gets premises drawn from its music.
 func TestThemelessSessionGetsPremisesFromItsMusic(t *testing.T) {
 	f := &fakeOllama{
-		reply:      "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
-		situations: situationsJSON(premiseSeedsPerCall),
-		premises:   func(n int) string { return premiseBatchJSON(n*100, n*100+1) },
+		reply:    "[Verse]\nsteel in the water\n\n[Chorus]\nhold the line",
+		angles:   anglesJSON(premiseAnglesPerCall),
+		premises: func(n int) string { return premiseBatchJSON(n*100, n*100+1) },
 	}
 	srv := f.server(t)
 	defer srv.Close()

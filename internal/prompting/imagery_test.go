@@ -74,6 +74,38 @@ func TestWornWordsAreTheOnesAThirdOfTheSheetsShare(t *testing.T) {
 	if got := m.worn("en"); len(got) != 1 || got[0] != "bell" {
 		t.Fatalf("worn words of a four-sheet session = %v, want [bell]", got)
 	}
+	// A plain verb or adjective is held to a higher bar than an image:
+	// "stands" in a third of the sheets is how songs are written, and
+	// only at two fifths is it worn. The words no line can do without
+	// ("know", "feel", "see") never are.
+	m = newImagery()
+	for i := 0; i < 10; i++ {
+		sheet := "[Verse]\nWe know and feel and see it"
+		if i < 4 {
+			sheet += "\nShe stands by the wall" // four of ten: a third, and two fifths
+		}
+		if i >= 4 && i < 7 {
+			sheet += "\nHe held the rope" // three of ten: under a third
+		}
+		if i >= 6 {
+			sheet += "\nSlow river, a lantern" // four of ten
+		}
+		m.note("en", sheet)
+	}
+	if got := m.worn("en"); strings.Join(got, ",") != "lantern,river,wall,slow,stands" {
+		t.Fatalf("worn words = %v, want the images, then the plain words at two fifths", got)
+	}
+	m = newImagery()
+	for i := 0; i < 20; i++ {
+		sheet := "[Verse]\nA line"
+		if i < 7 {
+			sheet += "\nShe stands by the wall" // seven of twenty: a third, not two fifths
+		}
+		m.note("en", sheet)
+	}
+	if got := m.worn("en"); strings.Join(got, ",") != "line,wall" {
+		t.Fatalf("worn words = %v: a plain word in a third of the sheets is not worn yet", got)
+	}
 	// The list handed to the writer is capped.
 	m = newImagery()
 	for i := 0; i < 5; i++ {

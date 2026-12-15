@@ -31,6 +31,8 @@ import (
 //	sheets.jsonl  one line per sheet: language, premise, title, lyrics
 //	events.jsonl  every log line the builder and the writer emitted
 //	calls.jsonl   every chat call: what it was for, seconds, attempt
+//	chats.jsonl   what each plan, section and premise call was asked and
+//	              what it answered
 //
 // Run manually, with the music engine off the graphics card:
 //
@@ -67,6 +69,12 @@ func TestVarietyLive(t *testing.T) {
 
 	calls := newCallRecorder(t, filepath.Join(outDir, "calls.jsonl"))
 	defer calls.close()
+	chats, err := os.Create(filepath.Join(outDir, "chats.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chats.Close()
+	calls.chats = json.NewEncoder(chats)
 	proxy := httptest.NewServer(calls)
 	defer proxy.Close()
 
@@ -172,6 +180,9 @@ type callRecorder struct {
 	enc  *json.Encoder
 	last string // base request of the previous section call
 	try  int
+	// chats, when set, receives the request and the answer of every
+	// call that is not a caption or a title.
+	chats *json.Encoder
 }
 
 func newCallRecorder(t *testing.T, path string) *callRecorder {
@@ -221,8 +232,31 @@ func (c *callRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"at": start.Format(time.RFC3339Nano), "kind": kind, "attempt": attempt,
 			"seconds": time.Since(start).Seconds(), "status": resp.StatusCode,
 		})
+		if c.chats != nil && kind != "caption" && kind != "title" {
+			var answer struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			}
+			_ = json.Unmarshal(reply, &answer)
+			_ = c.chats.Encode(map[string]any{
+				"kind": kind, "attempt": attempt, "user": lastUser(req), "reply": answer.Message.Content,
+			})
+		}
 		c.mu.Unlock()
 	}
+}
+
+// lastUser is the user message of a chat request.
+func lastUser(req map[string]any) string {
+	msgs, _ := req["messages"].([]any)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if m, _ := msgs[i].(map[string]any); m["role"] == "user" {
+			s, _ := m["content"].(string)
+			return s
+		}
+	}
+	return ""
 }
 
 // classify names what a chat call is for and, for a lyric section, which
@@ -254,8 +288,8 @@ func (c *callRecorder) classify(req map[string]any) (string, int) {
 		return "plan", 0
 	case premiseSystem:
 		return "premises", 0
-	case premiseSeedSystem:
-		return "premise_seed", 0
+	case premiseAngleSystem:
+		return "premise_angles", 0
 	case captionSystem:
 		return "caption", 0
 	case titleSongSystem:

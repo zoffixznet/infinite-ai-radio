@@ -16,9 +16,10 @@ import (
 // Scribe is the craft-aware lyric writer. It splits the job the way the
 // research says a small local model needs: the model only ever proposes
 // words while Go owns everything checkable - the song's structure, the
-// rhyme plan (concrete end-word candidates from the pronouncing
-// dictionary, not "please rhyme"), syllable discipline, repetition
-// budgets and topic grounding. Sections are written one call at a time,
+// rhyme plan (which lines rhyme, checked against the pronouncing
+// dictionary, with concrete end-word candidates handed over when a
+// pair misses), syllable discipline, repetition budgets and topic
+// grounding. Sections are written one call at a time,
 // validated deterministically, and rewritten with specific numeric
 // feedback (a bounded number of tries) before the best attempt is
 // kept: small models cannot judge their own writing, but they follow
@@ -143,11 +144,19 @@ func (s *Scribe) Generate(ctx context.Context, llm LLM, req LyricsRequest) (stri
 		topic = "a scene matching the mood of the music"
 	}
 
-	// The rhyme plan: one seed word per rhyming pair, each pair on its
-	// own vowel sound so no two sections rhyme on the same sound (the
-	// mono-rhyme failure), candidates expanded from the dictionary.
+	// The rhyme plan: which lines of each section rhyme, each pair on
+	// its own vowel sound so no two sections rhyme on the same sound
+	// (the mono-rhyme failure). The writer finds the rhyme in its own
+	// words first; a pair that misses is handed end-word candidates
+	// from the dictionary for the word it already chose (see
+	// rhymeProblem).
 	usedEnds := map[string]bool{}
+	usedSounds := map[string]string{}
 	hook := s.usableHook(brief, req)
+	// The words the recent songs wore out stay out of this one's
+	// lines, except the ones its hook and title are made of: a song
+	// called after a chain says "chain".
+	worn := sectionWorn(brief, hook, req)
 
 	written := make([][]string, len(form))
 	var summary []string
@@ -171,25 +180,22 @@ func (s *Scribe) Generate(ctx context.Context, llm LLM, req LyricsRequest) (stri
 		rules = append(rules, fmt.Sprintf("exactly %d lines", sec.Lines))
 		rules = append(rules, fmt.Sprintf("%d-%d syllables per line (aim for 7 or 8)", scribeSyllableMin, scribeSyllableMax))
 
-		spec.allowed = map[int][]string{}
 		spec.fixed = map[int]string{}
-		// Rhyme menus go LAST in the rule list: small models weight the
-		// end of the prompt most, and the menus are the hardest rule.
+		spec.usedSounds = usedSounds
+		// Rhyme rules go LAST in the rule list: small models weight the
+		// end of the prompt most, and rhyme is the hardest rule.
 		var rhymeRules []string
 		switch sec.Kind {
 		case "chorus":
-			seed := ""
 			if hook != "" {
 				spec.fixed[0] = hook
 				rules = append(rules, "line 1 must be exactly: "+hook)
-				seed = prosody.EndWord(hook)
 			}
 			spec.mentions = s.topicMentions(brief, req, 3)
 			if hook == "" && len(spec.mentions) > 0 {
 				rules = append(rules, "mention at least one of: "+strings.Join(spec.mentions, ", "))
 			}
-			rhymeRules = s.pairRules(&spec, rhymePair{0, 1}, seed, rhymeRules, usedEnds)
-			rhymeRules = s.pairRules(&spec, rhymePair{2, 3}, "", rhymeRules, usedEnds)
+			rhymeRules = append(rhymeRules, pairRule(&spec, rhymePair{0, 1}), pairRule(&spec, rhymePair{2, 3}))
 		case "verse":
 			spec.mentions = s.verseMentions(brief, sec.Tag, verses)
 			if len(spec.mentions) > 0 {
@@ -197,8 +203,8 @@ func (s *Scribe) Generate(ctx context.Context, llm LLM, req LyricsRequest) (stri
 			}
 			spec.avoidWords = contentWordsOf(flattenLines(written))
 			spec.avoidLines = flattenLines(written)
-			rhymeRules = s.pairRules(&spec, rhymePair{1, 3}, "", rhymeRules, usedEnds)
-			rhymeRules = append(rhymeRules, "lines 1 and 3 must not rhyme with anything")
+			rhymeRules = append(rhymeRules, pairRule(&spec, rhymePair{1, 3}),
+				"lines 1 and 3 must not rhyme with anything")
 		case "bridge":
 			rules = append(rules, "a shift in perspective: step back or look ahead", "no rhyme needed")
 			spec.mentions = s.topicMentions(brief, req, 2)
@@ -206,13 +212,30 @@ func (s *Scribe) Generate(ctx context.Context, llm LLM, req LyricsRequest) (stri
 			spec.avoidLines = flattenLines(written)
 		}
 		rules = append(rules, "end each line on a different word")
+		// The words a section is told to mention are its own to use,
+		// worn or not.
+		spec.worn = withoutStems(worn, spec.mentions)
+		if len(spec.worn) > 0 {
+			rules = append(rules, "do not use these words, the last songs wore them out: "+strings.Join(sortedValues(spec.worn), ", "))
+		}
 		rules = append(rules, rhymeRules...)
 
-		lines := s.writeSection(ctx, llm, req, brief, topic, sec, spec, rules, summary, usedEnds)
+		lines := s.writeSection(ctx, llm, req, withoutWorn(brief, spec.worn), topic, sec, spec, rules, summary, usedEnds)
 		written[idx] = lines
 		for _, l := range lines {
 			if e := prosody.EndWord(l); e != "" {
 				usedEnds[e] = true
+			}
+		}
+		// The sound each of this section's pairs rhymed on is spent: the
+		// sections still to come rhyme on others.
+		for _, p := range spec.pairs {
+			if p[0] >= len(lines) || p[1] >= len(lines) {
+				continue
+			}
+			a, b := prosody.EndWord(lines[p[0]]), prosody.EndWord(lines[p[1]])
+			if prosody.Rhymes(a, b) {
+				usedSounds[prosody.Nucleus(a)] = a + "/" + b
 			}
 		}
 		summary = append(summary, sec.Tag+"\n  "+strings.Join(lines, "\n  "))
@@ -248,51 +271,18 @@ func (s *Scribe) Generate(ctx context.Context, llm LLM, req LyricsRequest) (stri
 	return b.String(), nil
 }
 
-// pairRules assigns end-word candidates to a rhyme pair and renders the
-// rule text. seed may be empty, in which case a fresh seed is picked
-// from the brief on an unused vowel sound.
-func (s *Scribe) pairRules(spec *sectionSpec, pair rhymePair, seed string, rules []string, usedEnds map[string]bool) []string {
-	usedNuclei := map[string]bool{}
-	for e := range usedEnds {
-		if n := prosody.Nucleus(e); n != "" {
-			usedNuclei[n] = true
-		}
-	}
-	for _, a := range spec.allowed {
-		for _, w := range a {
-			if n := prosody.Nucleus(w); n != "" {
-				usedNuclei[n] = true
-			}
-		}
-	}
-	fixedSeed := seed != ""
-	if seed == "" {
-		seed = pickRhymeSeed(specSeedPool(*spec), usedNuclei, usedEnds)
-	}
-	if seed == "" {
-		rules = append(rules, fmt.Sprintf("lines %d and %d must rhyme with each other (a near rhyme is fine)", pair[0]+1, pair[1]+1))
-		spec.pairs = appendPair(spec.pairs, pair)
-		return rules
-	}
-	cands := prosody.FindRhymes(seed, usedEnds).Candidates(6)
-	if len(cands) < 2 {
-		rules = append(rules, fmt.Sprintf("lines %d and %d must rhyme with each other (a near rhyme is fine)", pair[0]+1, pair[1]+1))
-		spec.pairs = appendPair(spec.pairs, pair)
-		return rules
-	}
-	if fixedSeed {
-		// The first line's end is already fixed (the hook); only the
-		// partner line chooses from the candidates.
-		spec.allowed[pair[1]] = cands
-		rules = append(rules, fmt.Sprintf("line %d must end with one of: %s", pair[1]+1, strings.Join(cands, ", ")))
-	} else {
-		pool := append([]string{seed}, cands...)
-		spec.allowed[pair[0]] = pool
-		spec.allowed[pair[1]] = pool
-		rules = append(rules, fmt.Sprintf("lines %d and %d each end with a different word from: %s", pair[0]+1, pair[1]+1, strings.Join(pool, ", ")))
-	}
+// pairRule holds two lines of a section to rhyme and renders the rule.
+// It names no end words. A small model handed a menu of them ends the
+// line on one whether or not the line then means anything ("Dreams
+// keep their socks"); left to rhyme in its own words it writes the
+// line first, and the dictionary's candidates wait for the pair that
+// missed.
+func pairRule(spec *sectionSpec, pair rhymePair) string {
 	spec.pairs = appendPair(spec.pairs, pair)
-	return rules
+	if _, fixed := spec.fixed[pair[0]]; fixed {
+		return fmt.Sprintf("line %d must rhyme with line %d (a near rhyme is fine)", pair[1]+1, pair[0]+1)
+	}
+	return fmt.Sprintf("lines %d and %d must rhyme with each other (a near rhyme is fine)", pair[0]+1, pair[1]+1)
 }
 
 func appendPair(pairs []rhymePair, p rhymePair) []rhymePair {
@@ -304,51 +294,21 @@ func appendPair(pairs []rhymePair, p rhymePair) []rhymePair {
 	return append(pairs, p)
 }
 
-// specSeedPool lists candidate seed words: hardy common fallbacks; the
-// caller's brief words are tried first via pickRhymeSeed's pool order.
-func specSeedPool(spec sectionSpec) []string {
-	return append(append([]string{}, spec.mentions...),
-		"day", "road", "home", "town", "door", "ground", "line", "side", "sound", "way")
-}
-
-// pickRhymeSeed finds a seed word whose vowel sound is not yet used in
-// the song and that has enough rhyme candidates to hand the model a
-// real choice.
-func pickRhymeSeed(pool []string, usedNuclei, usedEnds map[string]bool) string {
-	for _, w := range pool {
-		w = prosody.Normalize(w)
-		if w == "" || usedEnds[w] || !prosody.Known(w) || !prosody.Common(w) {
-			continue
-		}
-		if n, _ := prosody.Syllables(w); n > 2 {
-			continue
-		}
-		nuc := prosody.Nucleus(w)
-		if nuc == "" || usedNuclei[nuc] {
-			continue
-		}
-		if len(prosody.FindRhymes(w, usedEnds).Candidates(6)) >= 3 {
-			return w
-		}
-	}
-	return ""
-}
-
 // brief runs the planning call, retrying once, and falls back to a
 // Go-built brief from the song's subject so the pipeline always has
 // something concrete to write from. The plan is made from the song's
-// own premise: the session's theme is what the premise was written
-// from, and is not shown here again - a plan handed the theme's words
-// builds every song on them.
+// own premise, which takes the theme's place as the topic; the
+// session's theme rides along as what the whole album is about.
 func (s *Scribe) brief(ctx context.Context, llm LLM, req LyricsRequest) scribeBrief {
 	topic := req.subject()
 	if topic == "" {
 		topic = "no set topic: invent one plain, everyday scene that fits the music's mood, and name it in the hook"
 	}
-	user := "MUSIC STYLE: " + req.Style + "\nSONG TOPIC: " + topic
-	if req.scene() {
-		user += "\n" + sceneVoice
+	user := "MUSIC STYLE: " + req.Style
+	if theme := req.background(); theme != "" {
+		user += "\nALBUM THEME: " + theme
 	}
+	user += "\nSONG TOPIC: " + topic
 	if len(req.AvoidHooks) > 0 {
 		user += "\nHooks already used recently, do not reuse or echo them: " + strings.Join(req.AvoidHooks, " | ")
 	}
@@ -551,6 +511,82 @@ func wornInPlan(b scribeBrief, avoid []string) []string {
 	return out
 }
 
+// sectionWorn is what the worn words come to for one song's lines:
+// each worn word by its stem, without the ones the song's hook and
+// title are made of.
+func sectionWorn(b scribeBrief, hook string, req LyricsRequest) map[string]string {
+	if len(req.AvoidWords) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for _, w := range req.AvoidWords {
+		out[wordStem(w)] = w
+	}
+	return withoutStems(out, prosody.Words(hook+" "+b.Title))
+}
+
+// withoutStems returns the worn words less the ones among words.
+func withoutStems(worn map[string]string, words []string) map[string]string {
+	if len(worn) == 0 {
+		return nil
+	}
+	skip := map[string]bool{}
+	for _, w := range words {
+		skip[wordStem(prosody.Normalize(w))] = true
+	}
+	out := map[string]string{}
+	for stem, w := range worn {
+		if !skip[stem] {
+			out[stem] = w
+		}
+	}
+	return out
+}
+
+// withoutWorn is the plan as a section is shown it: the words to draw
+// from, less the ones the section is told not to use.
+func withoutWorn(b scribeBrief, worn map[string]string) scribeBrief {
+	if len(worn) == 0 {
+		return b
+	}
+	keep := func(list []string) []string {
+		var out []string
+		for _, w := range list {
+			if _, is := worn[wordStem(w)]; !is {
+				out = append(out, w)
+			}
+		}
+		return out
+	}
+	b.Nouns, b.Verbs = keep(b.Nouns), keep(b.Verbs)
+	var images []string
+	for _, im := range b.Images {
+		clean := true
+		for _, w := range prosody.Words(im) {
+			if _, is := worn[wordStem(w)]; is {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			images = append(images, im)
+		}
+	}
+	b.Images = images
+	return b
+}
+
+// sortedValues lists a lookup's values in order, so a prompt built
+// from it reads the same every time.
+func sortedValues(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // wornStems is the lookup for the words a request says are worn out.
 func wornStems(req LyricsRequest) map[string]bool {
 	worn := map[string]bool{}
@@ -567,7 +603,7 @@ func fallbackBrief(req LyricsRequest) scribeBrief {
 	subject := req.subject()
 	// The standard shape when no plan exists: two verses and a bridge.
 	b := scribeBrief{Setting: req.subjectLine(), Story: subject, Verses: 2, Bridge: true}
-	// A premise names its person, and a name is nothing to hang a
+	// A premise may name someone, and a name is nothing to hang a
 	// chorus on; neither is a word the recent songs wore out.
 	worn, names := wornStems(req), properNames(subject)
 	words := contentWordsPlain(subject)
@@ -720,7 +756,7 @@ func (s *Scribe) writeSection(ctx context.Context, llm LLM, req LyricsRequest, b
 		// tokens too, and a reasoning phase eats the whole budget
 		// before a single lyric line comes out (measured: sections
 		// came back empty). The brief keeps thinking; the writes rely
-		// on concrete menus plus the validators instead.
+		// on concrete rules plus the validators instead.
 		noThink := false
 		// min-p with top-p off is the measured best creative sampler
 		// combination; repetition control stays in the validators.
@@ -887,13 +923,16 @@ own script. Simple concrete words; stay strictly on the given topic.`, req.Write
 	if topic == "" {
 		topic = "matching the mood of the music"
 	}
-	user := "MUSIC STYLE: " + req.Style + "\nLYRICS TOPIC: " + topic
-	if req.scene() {
+	user := "MUSIC STYLE: " + req.Style
+	if theme := req.background(); theme != "" {
+		user += "\nALBUM THEME: " + theme
+	}
+	user += "\nLYRICS TOPIC: " + topic
+	if strings.TrimSpace(req.Premise) != "" {
 		// A premise is always written in English, and a small model
-		// copies an English topic into the song word for word unless
-		// it is told the topic is not the song.
-		user += "\n" + sceneVoice + " The topic is told in English; the song itself is entirely in " +
-			req.WriteIn() + "."
+		// copies an English paragraph into the song word for word
+		// unless it is told the topic is not the song.
+		user += "\nThe topic is described in English; the song itself is entirely in " + req.WriteIn() + "."
 	}
 	if note := req.wornWordsNote(); note != "" {
 		user += "\n" + note

@@ -364,15 +364,15 @@ func (f *langFake) server(t *testing.T) *httptest.Server {
 				}
 				return list[n]
 			}
-			premises, situations := isPremiseCall(system)
+			premises, angles := isPremiseCall(system)
 			f.mu.Lock()
 			switch {
 			case premises:
 				// This helper writes no premises: the songs take their
 				// subject from the theme, as the scripts here expect.
 				reply = `{"premises":[]}`
-			case situations:
-				reply = `{"situations":[]}`
+			case angles:
+				reply = `{"angles":[]}`
 			case len(req.Format) > 0:
 				f.nameSys = append(f.nameSys, system)
 				reply = pick(f.names, f.naming.Add(1)-1)

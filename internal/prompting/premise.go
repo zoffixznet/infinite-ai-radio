@@ -21,16 +21,22 @@ import (
 // theme is a handful of words ("inner fire, defiance, breaking
 // chains"), and a writer asked for a song about those words every time
 // writes the same song every time. So the theme is first turned into
-// premises: short paragraphs, each one concrete scene from one
-// particular person's life that carries the theme's feeling without
-// naming it. Every song is written from a premise of its own.
+// premises: short paragraphs, each a fuller description of one angle on
+// the theme - what one song is about, its mood, what it dwells on -
+// written to suit the session's music. Every song is written from a
+// premise of its own.
+//
+// A premise says what a song is about and nothing about how to sing
+// it. Whether the song has a narrator, characters or a place is left
+// to the lyric writer, as it always was with the bare theme: an anthem
+// wants none of them, a ballad may want all three.
 //
 // The premises are kept in a pool per theme that refills as songs use
 // it up, and the pool lives on disk so a restart finds it stocked.
 
 // Premise is one song's subject.
 type Premise struct {
-	// Summary is the premise in one line: who, where, what happens.
+	// Summary is the premise in one line: the angle it takes.
 	Summary string `json:"summary,omitempty"`
 	// Text is the paragraph the song is written from.
 	Text string `json:"text"`
@@ -59,19 +65,24 @@ const (
 	// pool goes first.
 	premiseUnusedMax = 64
 	premisePoolsMax  = 12
-	// premiseSeedsPerCall is how many situations one seed call lists;
-	// premiseSeedsMax caps the unused ones kept.
-	premiseSeedsPerCall = 24
-	premiseSeedsMax     = 48
-	// A premise outside these word counts is thrown away: shorter is a
-	// caption, longer is a story.
-	premiseMinWords = 40
-	premiseMaxWords = 130
+	// premiseAnglesPerCall is how many angles one angle call lists;
+	// premiseAnglesMax caps the unused ones kept.
+	premiseAnglesPerCall = 24
+	premiseAnglesMax     = 48
+	// A premise outside these word counts is thrown away: shorter is
+	// the theme again, longer is a story the writer would retell. The
+	// model writes 55 to 85.
+	premiseMinWords = 30
+	premiseMaxWords = 110
+	// premiseMinNew is the fewest content words a premise must add to
+	// the theme's own: one that adds fewer is the theme restated.
+	premiseMinNew = 8
 	// premiseBodyAlike and premiseSummaryAlike are the shares of
 	// shared content words (Jaccard) at which a premise repeats one
-	// already written. Measured: lower rejects premises that read as
-	// distinct, higher only catches word-for-word repeats.
-	premiseBodyAlike    = 0.20
+	// already written. Bodies are compared without the theme's words,
+	// which every premise of a theme is free to use. Measured: distinct
+	// premises of one theme share up to a fifth of their words.
+	premiseBodyAlike    = 0.30
 	premiseSummaryAlike = 0.5
 	// premiseSpareCalls is how many calls a refill may make beyond the
 	// ones its size needs, so a run of rejections ends the refill and
@@ -83,18 +94,15 @@ const (
 	premiseRest = 10 * time.Minute
 )
 
-const premiseSystem = "You are a story editor for a songwriter. You turn a broad theme into song premises: " +
-	"each one a single concrete scene from one particular person's life - who they are, where they are, " +
-	"the moment it happens, and what changes for them. The theme is the feeling underneath; it is never named. " +
-	"The stakes must be strong enough to carry the music's energy. A premise is about a life, not about music: " +
-	"nobody in it sings, raps, plays an instrument or performs. Every premise must be a different life: " +
-	"different kind of person, age, place, time and trouble. Write plain, specific English prose. Reply in JSON."
+const premiseSystem = "You help a songwriter fill an album. You turn the album's short theme into song premises: " +
+	"each premise describes what one song is about - one angle on the theme, the song's mood, and what it dwells on - " +
+	"written to suit the music's style. Every premise takes a different angle. Write plain English prose. Reply in JSON."
 
-const premiseSeedSystem = "You help a songwriter find subjects. Reply in JSON."
+const premiseAngleSystem = "You help a songwriter find subjects. Reply in JSON."
 
-// premiseSchema splits the paragraph into four fields. A single
-// "premise" string ignores every word count it is given; four short
-// fields come back at the right length.
+// premiseSchema splits the paragraph into three fields. A single
+// "premise" string ignores every word count it is given; short fields
+// come back at the right length.
 var premiseSchema = json.RawMessage(`{
 	"type": "object",
 	"properties": {
@@ -104,24 +112,23 @@ var premiseSchema = json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"summary": {"type": "string"},
-					"person":  {"type": "string"},
-					"place":   {"type": "string"},
-					"trouble": {"type": "string"},
-					"turn":    {"type": "string"}
+					"about":   {"type": "string"},
+					"mood":    {"type": "string"},
+					"dwells":  {"type": "string"}
 				},
-				"required": ["summary", "person", "place", "trouble", "turn"]
+				"required": ["summary", "about", "mood", "dwells"]
 			}
 		}
 	},
 	"required": ["premises"]
 }`)
 
-var premiseSeedSchema = json.RawMessage(`{
+var premiseAngleSchema = json.RawMessage(`{
 	"type": "object",
 	"properties": {
-		"situations": {"type": "array", "items": {"type": "string"}}
+		"angles": {"type": "array", "items": {"type": "string"}}
 	},
-	"required": ["situations"]
+	"required": ["angles"]
 }`)
 
 // premiseSource is what premises are made from: the session's theme
@@ -133,7 +140,8 @@ type premiseSource struct {
 	// Style is the rendered music description.
 	Style string
 	// Genres are the session's genre tags, which a premise must not
-	// name: the style keeps leaking into the subject otherwise.
+	// name: a premise that names the music makes a song about the
+	// music.
 	Genres []string
 }
 
@@ -156,8 +164,8 @@ type premisePool struct {
 	// Recent are the newest premises written, used or not, newest
 	// last: what the next ones must differ from.
 	Recent []Premise `json:"recent,omitempty"`
-	// Situations are the unused starting points, already shuffled.
-	Situations []string `json:"situations,omitempty"`
+	// Angles are the unused starting points, already shuffled.
+	Angles []string `json:"angles,omitempty"`
 	// Facet counts the stand-ins taken from the theme's own facets.
 	Facet int `json:"facet,omitempty"`
 	// restUntil is when a pool whose refill produced nothing may be
@@ -392,37 +400,37 @@ func (st *premiseStore) recentSummaries(key string, n int) []string {
 	return out
 }
 
-// deal hands out up to n unused situations.
-func (st *premiseStore) deal(key string, n int) []string {
+// dealAngles hands out up to n unused angles.
+func (st *premiseStore) dealAngles(key string, n int) []string {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	p := st.poolLocked(key)
-	if n > len(p.Situations) {
-		n = len(p.Situations)
+	if n > len(p.Angles) {
+		n = len(p.Angles)
 	}
-	out := append([]string(nil), p.Situations[:n]...)
-	p.Situations = append([]string(nil), p.Situations[n:]...)
+	out := append([]string(nil), p.Angles[:n]...)
+	p.Angles = append([]string(nil), p.Angles[n:]...)
 	return out
 }
 
-// addSituations shuffles fresh situations in behind the unused ones.
-func (st *premiseStore) addSituations(key string, fresh []string) {
+// addAngles shuffles fresh angles in behind the unused ones.
+func (st *premiseStore) addAngles(key string, fresh []string) {
 	rand.Shuffle(len(fresh), func(i, j int) { fresh[i], fresh[j] = fresh[j], fresh[i] })
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	p := st.poolLocked(key)
-	p.Situations = append(p.Situations, fresh...)
-	if len(p.Situations) > premiseSeedsMax {
-		p.Situations = p.Situations[:premiseSeedsMax]
+	p.Angles = append(p.Angles, fresh...)
+	if len(p.Angles) > premiseAnglesMax {
+		p.Angles = p.Angles[:premiseAnglesMax]
 	}
 }
 
-// situationCount reports how many unused situations the pool holds.
-func (st *premiseStore) situationCount(key string) int {
+// angleCount reports how many unused angles the pool holds.
+func (st *premiseStore) angleCount(key string) int {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if p := st.pools[key]; p != nil {
-		return len(p.Situations)
+		return len(p.Angles)
 	}
 	return 0
 }
@@ -434,13 +442,14 @@ func (st *premiseStore) accept(src premiseSource, pr Premise) string {
 	if reason := premiseFault(src, pr); reason != "" {
 		return reason
 	}
-	body := contentStems(pr.Summary + " " + pr.Text)
+	theme := contentStems(src.Theme)
+	body := premiseStems(pr.Summary+" "+pr.Text, theme)
 	summary := contentStems(pr.Summary)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	p := st.poolLocked(src.key())
 	for _, have := range p.Recent {
-		if jaccard(body, contentStems(have.Summary+" "+have.Text)) >= premiseBodyAlike {
+		if jaccard(body, premiseStems(have.Summary+" "+have.Text, theme)) >= premiseBodyAlike {
 			return "repeats a premise"
 		}
 	}
@@ -463,11 +472,27 @@ func (st *premiseStore) accept(src premiseSource, pr Premise) string {
 	return ""
 }
 
+// premiseEchoWords are the request's own words coming back ("the song
+// dwells on ..."): they say nothing about what a premise is about.
+var premiseEchoWords = wordList("dwell dwells dwelling mood premise")
+
+// premiseStems is what a premise is made of beyond the theme: its
+// content-word stems without the theme's own, which every premise of
+// the theme may use, and without the request's echo.
+func premiseStems(text string, theme map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range contentWordsPlain(text) {
+		if stem := wordStem(w); !theme[stem] && !premiseEchoWords[w] {
+			out[stem] = true
+		}
+	}
+	return out
+}
+
 // premiseFault applies the rules that need no pool: a premise must be
-// whole, the right length, and must not restate the theme in the
-// theme's own words. One theme word is allowed - "she drives the coast
-// road" is a fair premise for a theme about late-night drives - two
-// mean the theme was copied instead of shown.
+// whole, the right length, and more than the theme given back. The
+// theme's words are welcome in it - a premise is the theme made
+// bigger - but one made of little else adds nothing to write from.
 func premiseFault(src premiseSource, pr Premise) string {
 	if pr.Summary == "" || pr.Text == "" {
 		return "incomplete"
@@ -476,36 +501,33 @@ func premiseFault(src premiseSource, pr Premise) string {
 		return "wrong length"
 	}
 	if theme := contentStems(src.Theme); len(theme) > 0 {
-		hits := 0
-		for stem := range contentStems(pr.Summary + " " + pr.Text) {
-			if theme[stem] {
-				hits++
-			}
-		}
-		if hits >= 2 {
-			return "restates the theme"
+		if added := premiseStems(pr.Summary+" "+pr.Text, theme); len(added) < premiseMinNew {
+			return "adds nothing to the theme"
 		}
 	}
 	return ""
 }
 
-// premiseMusicWords are what a premise about someone making music is
-// made of. The prompt forbids it and it still happens in a share of
-// premises: the style of the music leaks into the subject.
-var premiseMusicWords = wordList("song sing music guitar band synth melody rap drum")
+// premiseSoundWords are what a premise that describes the recording is
+// made of. A premise is asked what a song is about; told how it
+// sounds, the writer sings about guitars.
+var premiseSoundWords = stemSet("guitar bass bassline drum riff synth distortion turntable amp amplifier vocal")
 
 // premiseMusicFault rejects a premise that turned the music into its
-// subject: it names the session's genre, or leans on music words.
+// subject: it names the session's genre, or describes the instruments.
+// A theme that is itself about them ("slap bass and good times") makes
+// its words fair.
 func premiseMusicFault(src premiseSource, pr Premise) string {
 	flat := " " + flattenWords(pr.Summary+" "+pr.Text) + " "
+	theme := contentStems(src.Theme)
 	hits := map[string]bool{}
 	for _, w := range strings.Fields(flat) {
-		if stem := wordStem(w); premiseMusicWords[stem] {
+		if stem := wordStem(w); premiseSoundWords[stem] && !theme[stem] {
 			hits[stem] = true
 		}
 	}
 	if len(hits) >= 2 {
-		return "is about music"
+		return "describes the sound"
 	}
 	for _, mark := range genreMarks(src.Genres) {
 		if strings.Contains(flat, " "+mark+" ") {
@@ -519,7 +541,9 @@ func premiseMusicFault(src premiseSource, pr Premise) string {
 // away as being about the music: each tag as a whole, and any word of
 // it that is not an everyday one ("synthwave", "lo-fi"). Everyday
 // words stay out - a premise may well have a rock, a house or a
-// country road in it.
+// country road in it. A theme that names its genre ("funk nights")
+// cannot be written about at all under this rule, which is why the
+// songs then fall back on the theme's own facets.
 func genreMarks(genres []string) []string {
 	var out []string
 	add := func(mark string) {
@@ -626,8 +650,8 @@ func contentStems(text string) map[string]bool {
 }
 
 // properNames finds the names in a premise: capitalised words inside a
-// sentence, and a capitalised opener followed by a comma ("Tomas, 52,
-// pilots ..."). The dictionary knows most first names as ordinary
+// sentence, and a capitalised opener followed by a comma ("Tomas, the
+// pilot, ..."). The dictionary knows most first names as ordinary
 // words, so nothing else tells them from things to sing about.
 func properNames(text string) map[string]bool {
 	names := map[string]bool{}
@@ -665,9 +689,11 @@ var premiseGenericWords = wordList("says say said tells told asks asked after de
 // wornWords finds what the recent summaries lean on: content words
 // found in a quarter of them (and in three at least), at most six. A
 // small model copies the shape of the list it is shown - every premise
-// becomes "X refuses to ..." - and naming the worn words is what moves
-// it on. They are taken from the summaries only: taken from whole
-// premises they come out as filler the model ignores.
+// becomes "the fire that ..." - and naming the worn words is what
+// moves it on. The theme's own words can wear out like any other: that
+// is how a theme about fire gets songs that are not all about fire.
+// They are taken from the summaries only: taken from whole premises
+// they come out as filler the model ignores.
 func wornWords(summaries []string) []string {
 	need := max(3, len(summaries)/4)
 	count := map[string]int{}
@@ -721,85 +747,76 @@ func commonestForm(forms map[string]int) string {
 	return best
 }
 
-// themeWords lists the theme's own words as the premise call is told
-// not to copy them: the content words longer than three letters.
-func themeWords(theme string) []string {
-	var out []string
-	for _, w := range contentWordsPlain(theme) {
-		if len(w) > 3 {
-			out = append(out, w)
-		}
-	}
-	return out
-}
-
-// premisePrompt is the request for one batch of premises.
-func premisePrompt(src premiseSource, recent, situations []string, n int) string {
+// premisePrompt is the request for one batch of premises. It says what
+// a premise holds and that each must differ from the others, and
+// nothing about voice, people or places: those are the lyric writer's
+// to choose, song by song.
+func premisePrompt(src premiseSource, recent, angles []string, n int) string {
 	var b strings.Builder
 	theme := strings.TrimSpace(src.Theme)
 	if theme != "" {
-		fmt.Fprintf(&b, "Theme (the feeling underneath, never named): %s\n", theme)
+		fmt.Fprintf(&b, "Theme: %s\n", theme)
 	} else {
-		b.WriteString("There is no theme: draw the feeling from the music's mood alone.\n")
+		b.WriteString("There is no theme: the songs follow the mood of the music.\n")
 	}
 	fmt.Fprintf(&b, "Music: %s\n\n", src.Style)
 	if len(recent) > 0 {
-		b.WriteString("Already written - do not repeat any of these people, places or situations, go somewhere else:\n")
+		b.WriteString("Already written - take a different angle from every one of these:\n")
 		for _, s := range recent {
 			b.WriteString("- " + s + "\n")
 		}
 		b.WriteString("\n")
 	}
 	fmt.Fprintf(&b, "Write %d new premises.\n", n)
-	b.WriteString("For each give: summary (one line: who, where, what happens, under 15 words); " +
-		"person (first name, age, what they do, one sentence); place (the exact place and moment, one sentence); " +
-		"trouble (what pushes against them, one or two sentences); " +
-		"turn (what they do and what changes, one or two sentences).\n")
-	if len(situations) > 0 {
-		b.WriteString("Start each premise from its own situation, one per premise, in this order:\n")
-		for i, s := range situations {
-			fmt.Fprintf(&b, "%d. %s\n", i+1, s)
+	b.WriteString("For each give: summary (the song's angle in one line, under 12 words); " +
+		"about (what this song is about, two sentences); " +
+		"mood (the feeling of the song, one sentence: the feeling itself, not the instruments); " +
+		"dwells (what the song dwells on - the images, moments or thoughts it keeps coming back to, " +
+		"one or two sentences).\n")
+	if len(angles) > 0 {
+		b.WriteString("Start each premise from its own angle, one per premise, in this order:\n")
+		for i, a := range angles {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, a)
 		}
 	}
-	b.WriteString("Each premise is plainly about the feeling of the theme - a reader feels it without being told - " +
-		"and carries it at its true weight: hard music gets hard stakes, gentle music gets quiet moments.\n")
-	if words := themeWords(theme); len(words) > 0 {
-		fmt.Fprintf(&b, "Do not copy the theme's words (%s) into the premises; show the feeling through what happens.\n",
-			strings.Join(words, ", "))
+	if theme != "" {
+		b.WriteString("Each premise is a bigger, fuller version of the theme seen from its angle, and fits the music: " +
+			"hard music gets hard feelings, gentle music gets gentle ones.\n")
+	} else {
+		b.WriteString("Each premise fits the music: hard music gets hard feelings, gentle music gets gentle ones.\n")
 	}
 	if worn := wornWords(recent); len(worn) > 0 {
 		fmt.Fprintf(&b, "The premises above lean too hard on these words: %s. "+
-			"Build none of the new ones on them; find other actions and other places.\n", strings.Join(worn, ", "))
+			"Build none of the new ones on them; find other sides of the theme.\n", strings.Join(worn, ", "))
 	}
 	return b.String()
 }
 
-// premiseSeedPrompt asks for the situations premises start from. They
-// come from the model, for this theme: a fixed list of life's
-// occasions gives variety, but it overrides any theme gentler or more
-// particular than the list.
-func premiseSeedPrompt(src premiseSource) string {
-	feel := "the mood of this music"
+// premiseAnglePrompt asks for the angles premises start from. They
+// come from the model, for this theme: left to itself a batch of
+// premises is eight takes on the theme's first word, and a fixed list
+// of subjects would override any theme it did not fit.
+func premiseAnglePrompt(src premiseSource) string {
+	const shape = "Each is a short phrase of 4 to 10 words: a feeling, a moment, a memory, a promise, " +
+		"a question, a celebration, a loss. Make them as different from each other as you can."
 	if theme := strings.TrimSpace(src.Theme); theme != "" {
-		feel = "the feeling of this theme: " + theme
+		return fmt.Sprintf("Music: %s\nTheme: %s\nList %d different angles a song could take on this theme. "+
+			"Each names one side of the theme and stays plainly about it. %s", src.Style, theme, premiseAnglesPerCall, shape)
 	}
-	return fmt.Sprintf("Music: %s\nList %d different situations in which a person would feel %s. "+
-		"Each is a short phrase naming a kind of person and a place, like 'a night nurse on a children's ward'. "+
-		"Make them as different from each other as you can: ages, men and women, jobs, city and country, "+
-		"home and work. Do not use the theme's own words.", src.Style, premiseSeedsPerCall, feel)
+	return fmt.Sprintf("Music: %s\nList %d different things a song with this music's mood could be about. %s",
+		src.Style, premiseAnglesPerCall, shape)
 }
 
-// parsePremises reads one batch, joining each premise's four parts
+// parsePremises reads one batch, joining each premise's three parts
 // into its paragraph. ok is false for a reply that is not a batch at
 // all.
 func parsePremises(raw string) (out []Premise, ok bool) {
 	var reply struct {
 		Premises []struct {
 			Summary string `json:"summary"`
-			Person  string `json:"person"`
-			Place   string `json:"place"`
-			Trouble string `json:"trouble"`
-			Turn    string `json:"turn"`
+			About   string `json:"about"`
+			Mood    string `json:"mood"`
+			Dwells  string `json:"dwells"`
 		} `json:"premises"`
 	}
 	if err := json.Unmarshal([]byte(raw), &reply); err != nil {
@@ -807,7 +824,7 @@ func parsePremises(raw string) (out []Premise, ok bool) {
 	}
 	for _, p := range reply.Premises {
 		pr := Premise{Summary: strings.TrimRight(sanitizeLine(p.Summary, 200), ". ")}
-		parts := []string{p.Person, p.Place, p.Trouble, p.Turn}
+		parts := []string{p.About, p.Mood, p.Dwells}
 		whole := true
 		for i, part := range parts {
 			// The cap is far above any premise that passes: the length
@@ -830,18 +847,18 @@ func parsePremises(raw string) (out []Premise, ok bool) {
 	return out, true
 }
 
-// parseSituations reads one seed list, dropping what is not a short
+// parseAngles reads one list of angles, dropping what is not a short
 // phrase.
-func parseSituations(raw string) []string {
+func parseAngles(raw string) []string {
 	var reply struct {
-		Situations []string `json:"situations"`
+		Angles []string `json:"angles"`
 	}
 	if err := json.Unmarshal([]byte(raw), &reply); err != nil {
 		return nil
 	}
 	var out []string
 	seen := map[string]bool{}
-	for _, s := range reply.Situations {
+	for _, s := range reply.Angles {
 		s = strings.TrimRight(sanitizeLine(s, 160), ". ")
 		words := len(strings.Fields(s))
 		if words < 2 || words > 20 || seen[strings.ToLower(s)] {
@@ -892,10 +909,10 @@ func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, w
 		if have, _ := st.status(key); have >= want {
 			break
 		}
-		if st.situationCount(key) < batch {
+		if st.angleCount(key) < batch {
 			callCtx, cancel := context.WithTimeout(ctx, chatTimeout)
-			raw, err := llm.ChatWith(callCtx, premiseSeedSystem, premiseSeedPrompt(src), ChatOpts{
-				Format: premiseSeedSchema, Temperature: 1, Think: &noThink,
+			raw, err := llm.ChatWith(callCtx, premiseAngleSystem, premiseAnglePrompt(src), ChatOpts{
+				Format: premiseAngleSchema, Temperature: 1, Think: &noThink,
 				NumCtx: 8192, NumPredict: 1200, KeepAliveSeconds: scribeKeepAlive,
 			})
 			cancel()
@@ -903,20 +920,19 @@ func (st *premiseStore) stock(ctx context.Context, llm LLM, src premiseSource, w
 				res.Err = err
 				break
 			}
-			st.addSituations(key, parseSituations(raw))
+			st.addAngles(key, parseAngles(raw))
 		}
-		// Without situations the call still works, it only drifts
-		// sooner; with fewer than a batch, the batch is as many as
-		// there are.
-		situations := st.deal(key, batch)
+		// Without angles the call still works, it only drifts sooner;
+		// with fewer than a batch, the batch is as many as there are.
+		angles := st.dealAngles(key, batch)
 		n := batch
-		if len(situations) > 0 {
-			n = len(situations)
+		if len(angles) > 0 {
+			n = len(angles)
 		}
 		recent := st.recentSummaries(key, premiseRecentShown)
 		res.Calls++
 		callCtx, cancel := context.WithTimeout(ctx, chatTimeout)
-		raw, err := llm.ChatWith(callCtx, premiseSystem, premisePrompt(src, recent, situations, n), ChatOpts{
+		raw, err := llm.ChatWith(callCtx, premiseSystem, premisePrompt(src, recent, angles, n), ChatOpts{
 			Format: premiseSchema, Temperature: 1, Think: &noThink,
 			NumCtx: 8192, NumPredict: 200*n + 200, KeepAliveSeconds: scribeKeepAlive,
 		})

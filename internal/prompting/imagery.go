@@ -16,8 +16,10 @@ import (
 // song after song; hook lines are already kept apart (AvoidHooks), but
 // a session can share no chorus and still sing "chain" and "fire" in
 // every sheet. So the content words of the last sheets are remembered
-// per language, and the ones that turn up in about a third of them are
-// handed to the writer as words to build the next song without.
+// per language, and the worn ones are handed to the writer as words to
+// write the next song without: an image ("chain", "wall") once a third
+// of the sheets carry it, a plain word ("stands", "slow") once two
+// fifths do.
 
 const (
 	// imagerySheets is how many of the most recent sheets are
@@ -27,12 +29,11 @@ const (
 	// as worn, however few are remembered: below it, any word of a
 	// young session would be worn at once.
 	imageryMinSheets = 3
-	// imageryMaxWords and imageryMaxWordsOther cap the words handed to
-	// the writer, for English and for other languages. The list rides
-	// every lyric request, and a long ban list is one a small model
-	// stops reading.
-	imageryMaxWords      = 10
-	imageryMaxWordsOther = 8
+	// imageryMaxWords caps the words handed to the writer. The list
+	// rides every lyric request: a long ban list is one a small model
+	// stops reading, and one that takes the plain words away with the
+	// images leaves the writer reaching for strange ones.
+	imageryMaxWords = 6
 	// ImagerySeedSongs is how many of the songbook's most recent songs
 	// are read at start, so a restart does not forget what the songs
 	// before it wore out. It is several times imagerySheets because
@@ -40,13 +41,38 @@ const (
 	ImagerySeedSongs = 200
 )
 
-// weakLyricWords carry a line without being what it is about. Left in,
-// they are the most frequent words of any twenty sheets and crowd the
-// images out of a capped list.
-var weakLyricWords = wordList(`let lets make makes made take takes took taken come comes came coming see
-sees saw seen know knows knew say says said tell tells told ask asks asked feel feels felt feeling want
-wants wanted need needs keep keeps kept give gives gave find finds found think thinks thought look
-looks put puts way ways thing things time times yeah hey whoa gonna wanna gotta cause`)
+// lightLyricWords carry a line without being what it is about. Left
+// in, they are the most frequent words of any twenty sheets and crowd
+// everything else out of a capped list; no song can be written without
+// them, so they never count as worn.
+var lightLyricWords = stemSet(`let make made take took taken come came see saw seen know knew say said tell
+told ask feel felt want need keep kept give gave find found think thought look put way thing time yeah
+hey whoa gonna wanna gotta cause`)
+
+// plainLyricWords are the plain verbs of standing, holding and going,
+// and the adjectives of size and order. They are not images, and a
+// writer told to stay off them the moment three songs share one has
+// little plain left to say - but "stands" in seven songs of ten is
+// heard all the same. So an image (the fire, the chain, the wall) is
+// worn at a third of the sheets and one of these at two fifths: late
+// enough that the plain words are there to write with, early enough
+// that none of them ends up in more than half the songs.
+var plainLyricWords = stemSet(`stand stood hold held sit sat stay hit run ran walk turn move wait watch hear
+heard try stop start leave left live call show bring brought carry pull push reach step open close lie
+lay rest stare touch speak talk listen begin began end pass meet met follow lead led send sent set use
+work play pick lift drop throw threw catch caught fall fell become became remain seem mean meant hang
+hung stick stuck slow low high long old new good bad little big small past last first next same real
+true right whole full maybe always`)
+
+// stemSet builds a lookup of word stems from a space-separated list,
+// so one entry stands for every regular form of its word.
+func stemSet(words string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.Fields(words) {
+		out[wordStem(w)] = true
+	}
+	return out
+}
 
 // grammarWords are the commonest grammar words, of four letters and
 // more, of languages the radio is asked to sing in besides English.
@@ -121,10 +147,10 @@ func sheetImagery(english bool, lyrics string) map[string]string {
 		}
 		if english {
 			for _, w := range contentWordsPlain(line) {
-				if weakLyricWords[w] || prosody.Vocable(w) {
+				stem := wordStem(w)
+				if lightLyricWords[stem] || prosody.Vocable(w) {
 					continue
 				}
-				stem := wordStem(w)
 				if have, ok := out[stem]; !ok || len(w) < len(have) {
 					out[stem] = w
 				}
@@ -159,14 +185,18 @@ func (m *imagery) note(language string, lyrics string) {
 	m.sheets[language] = sheets
 }
 
-// worn lists the words the language's recent sheets lean on: the ones
-// found in a third of them or more (and in imageryMinSheets at least),
-// the most frequent first.
+// worn lists the words the language's recent sheets lean on, the most
+// frequent first: the ones found in a third of them or more (and in
+// imageryMinSheets at least), and the plain words (plainLyricWords)
+// found in two fifths. Of two words in as many sheets the image comes
+// first.
 func (m *imagery) worn(language string) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sheets := m.sheets[language]
 	need := max(imageryMinSheets, (len(sheets)+2)/3)
+	needPlain := max(imageryMinSheets, (2*len(sheets)+4)/5)
+	plain := func(key string) bool { return language == "en" && plainLyricWords[key] }
 	count := map[string]int{}
 	forms := map[string]map[string]int{}
 	for _, sheet := range sheets {
@@ -180,7 +210,7 @@ func (m *imagery) worn(language string) []string {
 	}
 	var keys []string
 	for key, n := range count {
-		if n >= need {
+		if n >= needPlain || (n >= need && !plain(key)) {
 			keys = append(keys, key)
 		}
 	}
@@ -188,14 +218,16 @@ func (m *imagery) worn(language string) []string {
 		if count[a] != count[b] {
 			return count[b] - count[a]
 		}
+		if plain(a) != plain(b) {
+			if plain(a) {
+				return 1
+			}
+			return -1
+		}
 		return strings.Compare(a, b)
 	})
-	limit := imageryMaxWordsOther
-	if language == "en" {
-		limit = imageryMaxWords
-	}
-	if len(keys) > limit {
-		keys = keys[:limit]
+	if len(keys) > imageryMaxWords {
+		keys = keys[:imageryMaxWords]
 	}
 	out := make([]string, 0, len(keys))
 	for _, key := range keys {

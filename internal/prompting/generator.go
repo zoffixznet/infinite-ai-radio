@@ -34,14 +34,17 @@ type LyricsRequest struct {
 	// Theme is what the song should be about; empty means "match the
 	// mood of the music".
 	Theme string
-	// Premise is this song's own subject: one concrete scene that
-	// carries the theme's feeling without naming it (see premise.go),
-	// or one facet of the theme when no premise could be made. It is
+	// Premise is this song's own subject: a short paragraph that takes
+	// one angle on the theme and says what the song is about, its mood
+	// and what it dwells on (see premise.go), or one facet of the theme
+	// when no premise could be made. It takes the theme's place as the
+	// topic the writer is given, and like the theme it says nothing
+	// about voice or characters: those stay the writer's choice. It is
 	// always in English, whatever language the song is sung in. Empty
 	// means the song is about the Theme itself.
 	Premise string
-	// PremiseLine is the premise in one line (who, where, what
-	// happens); empty when the premise is short enough to be its own.
+	// PremiseLine is the premise in one line (the angle it takes);
+	// empty when the premise is short enough to be its own.
 	PremiseLine string
 	// Language is the engine's language tag for sung vocals; empty
 	// means the engine was given no tag.
@@ -82,17 +85,15 @@ func (r LyricsRequest) subjectLine() string {
 	return r.subject()
 }
 
-// scene reports whether the subject is a premise paragraph - one
-// moment in one person's life - and not a short theme.
-func (r LyricsRequest) scene() bool {
-	return strings.TrimSpace(r.Premise) != "" && strings.TrimSpace(r.PremiseLine) != ""
+// background is the session's theme, for a song whose topic is a
+// premise of its own: the writer is given it beside the topic, as what
+// the whole session is about. Empty when the theme is the topic.
+func (r LyricsRequest) background() string {
+	if strings.TrimSpace(r.Premise) == "" {
+		return ""
+	}
+	return strings.TrimSpace(r.Theme)
 }
-
-// sceneVoice tells a writer how to sing a premise: a premise names a
-// person and tells their moment from outside, and a song about it
-// reads like a report unless it is sung from inside.
-const sceneVoice = "The topic is one moment in one person's life: sing it from inside that moment, " +
-	"in that person's own voice, and leave their name and age out."
 
 // wornWordsNote is the line that hands a writer the words to stay off,
 // or "" when there are none.

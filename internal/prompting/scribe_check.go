@@ -2,7 +2,6 @@ package prompting
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"iar/internal/prosody"
@@ -70,10 +69,12 @@ func (c checkResult) problems() string {
 type sectionSpec struct {
 	kind  string
 	lines int
-	// pairs lists line pairs that must rhyme; allowed constrains those
-	// lines' end words when non-empty.
-	pairs   []rhymePair
-	allowed map[int][]string
+	// pairs lists line pairs that must rhyme.
+	pairs []rhymePair
+	// usedSounds holds the vowel sounds the song's earlier sections
+	// rhymed on, each with the pair that spent it: a pair here must
+	// rhyme on another.
+	usedSounds map[string]string
 	// fixed pins a line's exact text (the chorus hook).
 	fixed map[int]string
 	// mentions: at least one must appear somewhere in the section.
@@ -83,6 +84,9 @@ type sectionSpec struct {
 	avoidWords []string
 	// avoidLines: lines already written elsewhere; near-copies reject.
 	avoidLines []string
+	// worn: words the session's recent songs wore out, by stem, which
+	// no line of this section may use.
+	worn map[string]string
 }
 
 // checkSection grades a section attempt against its spec and the end
@@ -147,6 +151,17 @@ func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) ch
 		if chantLine(line) {
 			hard("line %d carries no words (filler sounds, or one word repeated); write real lyrics", ln)
 		}
+		// A worn word lowers the score and is named when the section
+		// is sent back for something else, but never sends it back by
+		// itself: every rewrite is a chance for a line to be bent around
+		// a rule, and a word heard in one song too many costs less than
+		// a line that stopped making sense.
+		for _, w := range prosody.Words(line) {
+			if _, worn := spec.worn[wordStem(w)]; worn {
+				soft("line %d uses %q, a word the last songs wore out; say it with another word", ln, w)
+				break
+			}
+		}
 		if ws := prosody.Words(line); len(ws) > 0 && strings.HasPrefix(ws[0], "n") {
 			soft("start line %d with a different word (the singer garbles lines that start with n)", ln)
 		}
@@ -184,9 +199,8 @@ func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) ch
 	}
 
 	// Rhyme scheme: required pairs rhyme (and stay off the banned
-	// list); everything else must NOT rhyme with a required pair. A
-	// line that rhymes on a word outside its suggested menu is fine -
-	// the menu is a means, the rhyme is the rule.
+	// list), each on a sound no earlier section rhymed on; everything
+	// else must NOT rhyme with a required pair.
 	inPair := map[int]bool{}
 	for _, p := range spec.pairs {
 		inPair[p[0]], inPair[p[1]] = true, true
@@ -202,17 +216,20 @@ func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) ch
 			hard("%s/%s is the same word rhymed with itself; use different words", a, b)
 			continue
 		}
-		if prosody.Rhymes(a, b) || !prosody.Known(a) || !prosody.Known(b) {
+		if !prosody.Known(a) || !prosody.Known(b) {
 			continue
 		}
-		for _, li := range []int{p[0], p[1]} {
-			if list := spec.allowed[li]; len(list) > 0 {
-				if _, isFixed := spec.fixed[li]; !isFixed && !slices.Contains(list, ends[li]) {
-					hard("line %d must end with one of: %s", li+1, strings.Join(list, ", "))
-				}
+		if prosody.Rhymes(a, b) {
+			if _, isFixed := spec.fixed[p[0]]; isFixed {
+				continue
 			}
+			if spent, taken := spec.usedSounds[prosody.Nucleus(a)]; taken {
+				hard("lines %d and %d rhyme on the sound an earlier section already rhymed on (%s); rhyme them on a different sound",
+					p[0]+1, p[1]+1, spent)
+			}
+			continue
 		}
-		hard("lines %d and %d must rhyme (line %d ends on %q, line %d on %q)", p[0]+1, p[1]+1, p[0]+1, a, p[1]+1, b)
+		hard("%s", rhymeProblem(p, ends, spec, usedEnds))
 	}
 	for i, e := range ends {
 		if inPair[i] || e == "" {
@@ -266,6 +283,50 @@ func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) ch
 	}
 	return res
 }
+
+// rhymeProblem words the correction for a pair that does not rhyme.
+// It keeps one of the two lines as the writer wrote it and offers
+// end words for the other that rhyme with it - common words from the
+// pronouncing dictionary - so the fix changes one line's ending and
+// the rest of the section stands. When neither end word has rhymes
+// worth offering, the pair is simply asked to rhyme.
+func rhymeProblem(p rhymePair, ends []string, spec sectionSpec, usedEnds map[string]bool) string {
+	a, b := ends[p[0]], ends[p[1]]
+	msg := fmt.Sprintf("lines %d and %d must rhyme (line %d ends on %q, line %d on %q)", p[0]+1, p[1]+1, p[0]+1, a, p[1]+1, b)
+	taken := map[string]bool{}
+	for w := range usedEnds {
+		taken[w] = true
+	}
+	for _, e := range ends {
+		taken[e] = true
+	}
+	for _, try := range [][2]int{{p[0], p[1]}, {p[1], p[0]}} {
+		keep, change := try[0], try[1]
+		if _, fixed := spec.fixed[change]; fixed {
+			continue
+		}
+		if _, fixed := spec.fixed[keep]; !fixed {
+			if _, spent := spec.usedSounds[prosody.Nucleus(ends[keep])]; spent {
+				continue
+			}
+		}
+		cands := prosody.FindRhymes(ends[keep], taken).Candidates(rhymeMenuSize)
+		if len(cands) < minRhymeMenu {
+			continue
+		}
+		return msg + fmt.Sprintf("; keep line %d and end line %d on a word that rhymes with %q - %s - whichever makes sense there",
+			keep+1, change+1, ends[keep], strings.Join(cands, ", "))
+	}
+	return msg
+}
+
+// rhymeMenuSize is how many rhyming end words a missed pair is offered,
+// and minRhymeMenu the fewest worth offering: fewer bend the line
+// around whichever one is left.
+const (
+	rhymeMenuSize = 6
+	minRhymeMenu  = 4
+)
 
 // chantLine reports a line that carries no words: either only singable
 // filler ("doo doo doo") or one token repeated ("dumdam dumdam

@@ -33,22 +33,22 @@ type fakeOllama struct {
 	// repeats). maxFills, when set, fails every fill beyond it.
 	replies  []string
 	maxFills int32
-	// premises and situations, when set, answer the calls that write
+	// premises and angles, when set, answer the calls that write
 	// song premises and their starting points; premiseCalls counts the
 	// former and premiseAsks keeps what each was asked. Left unset the
 	// fake writes no premises, and those calls are not fills: the
 	// songs take their subject from the theme itself.
 	premises     func(n int) string
-	situations   string
+	angles       string
 	premiseCalls atomic.Int32
 	premiseMu    sync.Mutex
 	premiseAsks  []string
 }
 
 // isPremiseCall tells the calls that write song premises (and the
-// situations they start from) from the ones that write a song.
-func isPremiseCall(system string) (premises, situations bool) {
-	return system == premiseSystem, system == premiseSeedSystem
+// angles they start from) from the ones that write a song.
+func isPremiseCall(system string) (premises, angles bool) {
+	return system == premiseSystem, system == premiseAngleSystem
 }
 
 func (f *fakeOllama) server(t *testing.T) *httptest.Server {
@@ -83,11 +83,11 @@ func (f *fakeOllama) server(t *testing.T) *httptest.Server {
 			return
 		}
 		if len(req.Messages) > 1 {
-			premises, situations := isPremiseCall(req.Messages[0].Content)
-			if premises || situations {
-				reply := `{"situations":[]}`
-				if situations && f.situations != "" {
-					reply = f.situations
+			premises, angles := isPremiseCall(req.Messages[0].Content)
+			if premises || angles {
+				reply := `{"angles":[]}`
+				if angles && f.angles != "" {
+					reply = f.angles
 				}
 				if premises {
 					reply = `{"premises":[]}`

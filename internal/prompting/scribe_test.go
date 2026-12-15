@@ -12,9 +12,10 @@ import (
 	"iar/internal/prosody"
 )
 
-// scribeFake plays an obedient model: it reads the rule menus out of
-// the request and follows them. Driving Scribe with it proves the
-// prompts and the validators agree about what a good section is.
+// scribeFake plays an obedient model: it reads the rules out of the
+// request and follows them, rhyming the pairs it is told to rhyme each
+// on a sound of its own. Driving Scribe with it proves the prompts and
+// the validators agree about what a good section is.
 type scribeFake struct {
 	briefErr   bool
 	briefCalls int
@@ -22,6 +23,14 @@ type scribeFake struct {
 	requests   []string
 	freeEnds   []string
 	prefixAt   int
+	pairAt     int
+}
+
+// fakeRhymes are the pairs the fake rhymes with, each on its own vowel
+// sound and none on the sound of its hook ("mall").
+var fakeRhymes = [][2]string{
+	{"train", "rain"}, {"road", "load"}, {"town", "down"}, {"hill", "still"},
+	{"street", "feet"}, {"night", "fight"}, {"sun", "run"}, {"bed", "head"}, {"moon", "tune"},
 }
 
 func newScribeFake() *scribeFake {
@@ -52,12 +61,11 @@ func (f *scribeFake) nextPrefix() string {
 }
 
 var (
-	linesRe    = regexp.MustCompile(`exactly (\d+) lines`)
-	fixedRe    = regexp.MustCompile(`line 1 must be exactly: (.+)`)
-	menuOneRe  = regexp.MustCompile(`line (\d+) must end with one of: (.+)`)
-	menuPairRe = regexp.MustCompile(`lines (\d+) and (\d+) each end with a different word from: (.+)`)
-	bareRe     = regexp.MustCompile(`lines (\d+) and (\d+) must rhyme with each other`)
-	mentionRe  = regexp.MustCompile(`mention at least one of: (.+)`)
+	linesRe   = regexp.MustCompile(`exactly (\d+) lines`)
+	fixedRe   = regexp.MustCompile(`line 1 must be exactly: (.+)`)
+	partnerRe = regexp.MustCompile(`line (\d+) must rhyme with line (\d+)`)
+	bareRe    = regexp.MustCompile(`lines (\d+) and (\d+) must rhyme with each other`)
+	mentionRe = regexp.MustCompile(`mention at least one of: (.+)`)
 )
 
 func (f *scribeFake) Chat(_ context.Context, system, user string) (string, error) {
@@ -113,48 +121,28 @@ func (f *scribeFake) ChatWith(_ context.Context, system, user string, opts ChatO
 		mention = ""
 		return w + " "
 	}
-	pickFrom := func(menu string, avoid map[string]bool) string {
-		for _, w := range strings.Split(menu, ",") {
-			w = strings.TrimSpace(w)
-			if w != "" && !avoid[w] {
-				return w
-			}
-		}
-		return "road"
-	}
-	taken := map[string]bool{}
-	for _, m := range menuOneRe.FindAllStringSubmatch(user, -1) {
-		var idx int
+	// The hook's partner ends on the dictionary's first rhyme for the
+	// hook's last word.
+	for _, m := range partnerRe.FindAllStringSubmatch(user, -1) {
+		var idx, with int
 		fmt.Sscanf(m[1], "%d", &idx)
-		w := pickFrom(m[2], taken)
-		taken[w] = true
+		fmt.Sscanf(m[2], "%d", &with)
+		w := "road"
+		if c := prosody.FindRhymes(prosody.EndWord(lines[with-1]), nil).Candidates(1); len(c) > 0 {
+			w = c[0]
+		}
 		lines[idx-1] = f.nextPrefix() + " " + takeMention() + w
 		used[idx-1] = true
-	}
-	for _, m := range menuPairRe.FindAllStringSubmatch(user, -1) {
-		var i, j int
-		fmt.Sscanf(m[1], "%d", &i)
-		fmt.Sscanf(m[2], "%d", &j)
-		w1 := pickFrom(m[3], taken)
-		taken[w1] = true
-		w2 := pickFrom(m[3], taken)
-		taken[w2] = true
-		lines[i-1] = f.nextPrefix() + " " + takeMention() + w1
-		lines[j-1] = f.nextPrefix() + " " + w2
-		used[i-1], used[j-1] = true, true
 	}
 	for _, m := range bareRe.FindAllStringSubmatch(user, -1) {
 		var i, j int
 		fmt.Sscanf(m[1], "%d", &i)
 		fmt.Sscanf(m[2], "%d", &j)
-		if !used[i-1] {
-			lines[i-1] = "We ride the early train"
-			used[i-1] = true
-		}
-		if !used[j-1] {
-			lines[j-1] = "Out in the summer rain"
-			used[j-1] = true
-		}
+		pair := fakeRhymes[f.pairAt%len(fakeRhymes)]
+		f.pairAt++
+		lines[i-1] = f.nextPrefix() + " " + takeMention() + pair[0]
+		lines[j-1] = f.nextPrefix() + " " + pair[1]
+		used[i-1], used[j-1] = true, true
 	}
 	for i := range lines {
 		if used[i] {
@@ -579,9 +567,10 @@ func TestCheckSong(t *testing.T) {
 	}
 }
 
-func TestScribeSectionsPassValidatorsWithMenus(t *testing.T) {
-	// The obedient fake follows the menus; every section should pass
-	// on the first attempt, so write calls == unique sections.
+func TestScribeSectionsPassValidatorsFirstTime(t *testing.T) {
+	// The obedient fake rhymes where it is told to; every section
+	// should pass on the first attempt, so write calls == unique
+	// sections.
 	fake := newScribeFake()
 	_, err := (&Scribe{}).Generate(context.Background(), fake, LyricsRequest{
 		Style: "pop", Theme: "a good day in the sun",
@@ -686,5 +675,110 @@ func TestScribeStopsAskingAModelThatCannotThink(t *testing.T) {
 	// A fresh writer has learned nothing and tries thinking again.
 	if (&Scribe{}).thinkingIsADud() {
 		t.Fatal("a new writer started out refusing to think")
+	}
+}
+
+// A pair that misses its rhyme is handed end words for the line the
+// writer keeps: ordinary words - the menu for "way" once opened on
+// "aaa, aba, ae" - none already spent in the song. A word with no real
+// rhyme gets no menu, so no line is bent around one that only shares
+// a vowel.
+func TestAMissedRhymeIsOfferedOrdinaryWords(t *testing.T) {
+	verse := func(second, fourth string) []string {
+		return []string{
+			"We walk beside the paper", "They ride behind the " + second,
+			"You wait below the corner", "We stand around the " + fourth,
+		}
+	}
+	spec := sectionSpec{kind: "verse", lines: 4, pairs: []rhymePair{{1, 3}}, fixed: map[int]string{}}
+	problem := func(spec sectionSpec, lines []string, used map[string]bool) string {
+		res := checkSection(lines, spec, used)
+		for _, m := range res.hard {
+			if strings.Contains(m, "must rhyme") {
+				return m
+			}
+		}
+		return ""
+	}
+	menuRe := regexp.MustCompile(`keep line (\d) and end line (\d) on a word that rhymes with "(\w+)" - (.+) - whichever makes sense there`)
+
+	got := problem(spec, verse("way", "garden"), map[string]bool{"say": true})
+	m := menuRe.FindStringSubmatch(got)
+	if m == nil || m[1] != "2" || m[2] != "4" || m[3] != "way" {
+		t.Fatalf("the missed rhyme was reported as %q", got)
+	}
+	offered := strings.Split(m[4], ", ")
+	if len(offered) < minRhymeMenu {
+		t.Fatalf("only %v offered", offered)
+	}
+	for _, w := range offered {
+		if !prosody.RhymeWord(w) || !prosody.Rhymes("way", w) || w == "say" {
+			t.Errorf("%q offered as an end word for way", w)
+		}
+	}
+	// The first line has nothing to rhyme with: the second is kept.
+	if m := menuRe.FindStringSubmatch(problem(spec, verse("window", "town"), nil)); m == nil || m[1] != "4" || m[2] != "2" || m[3] != "town" {
+		t.Errorf("a pair whose first end word has no rhymes: %v", m)
+	}
+	// Neither has: the pair is asked to rhyme, and no menu is made up.
+	if got := problem(spec, verse("window", "silence"), nil); got == "" || strings.Contains(got, "keep line") {
+		t.Errorf("a pair with no rhymes to offer: %q", got)
+	}
+	// The hook is never the line to change.
+	chorus := sectionSpec{kind: "chorus", lines: 4, pairs: []rhymePair{{0, 1}}, fixed: map[int]string{0: "We are shopping at the mall"}}
+	lines := []string{"We are shopping at the mall", "They ride behind the garden", "You wait below the corner", "We stand around the window"}
+	if m := menuRe.FindStringSubmatch(problem(chorus, lines, nil)); m == nil || m[1] != "1" || m[2] != "2" || m[3] != "mall" {
+		t.Errorf("the hook's partner: %v", m)
+	}
+	// A sound an earlier section rhymed on is spent: a pair that rhymes
+	// on it is sent back, and it is not offered again.
+	spec.usedSounds = map[string]string{prosody.Nucleus("way"): "day/stay"}
+	res := checkSection(verse("way", "play"), spec, nil)
+	if len(res.hard) != 1 || !strings.Contains(res.hard[0], "rhyme on the sound an earlier section already rhymed on (day/stay)") {
+		t.Errorf("a pair on a spent sound: %v", res.hard)
+	}
+	if m := menuRe.FindStringSubmatch(problem(spec, verse("way", "town"), nil)); m == nil || m[3] != "town" {
+		t.Errorf("a missed rhyme whose first word is on a spent sound: %v", m)
+	}
+}
+
+// Lines that must rhyme are first asked for in the writer's own words:
+// no section is handed end words before it has written a line, since a
+// line written towards a listed word is bent around it.
+func TestSectionsRhymeInTheWritersOwnWordsFirst(t *testing.T) {
+	fake := newScribeFake()
+	if _, err := (&Scribe{}).Generate(context.Background(), fake, LyricsRequest{
+		Style: "pop", Theme: "a good day in the sun",
+	}); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	chorus, verses := 0, 0
+	for _, ask := range fake.requests[1:] {
+		for _, menu := range []string{"must end with one of", "end with a different word from", "that rhymes with"} {
+			if strings.Contains(ask, menu) {
+				t.Errorf("a first request names end words (%q):\n%s", menu, ask)
+			}
+		}
+		switch {
+		case strings.Contains(ask, "SECTION TO WRITE: Chorus"):
+			chorus++
+			for _, want := range []string{
+				"line 2 must rhyme with line 1 (a near rhyme is fine)",
+				"lines 3 and 4 must rhyme with each other (a near rhyme is fine)",
+			} {
+				if !strings.Contains(ask, want) {
+					t.Errorf("the chorus request lacks %q:\n%s", want, ask)
+				}
+			}
+		case strings.Contains(ask, "SECTION TO WRITE: Verse"):
+			verses++
+			if !strings.Contains(ask, "lines 2 and 4 must rhyme with each other (a near rhyme is fine)") ||
+				!strings.Contains(ask, "lines 1 and 3 must not rhyme with anything") {
+				t.Errorf("the verse request lost its rhyme scheme:\n%s", ask)
+			}
+		}
+	}
+	if chorus != 1 || verses != 2 {
+		t.Fatalf("%d chorus and %d verse requests", chorus, verses)
 	}
 }
