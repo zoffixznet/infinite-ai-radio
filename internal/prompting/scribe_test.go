@@ -494,6 +494,19 @@ func TestCheckSectionRejectsBannedRhymesAndCliches(t *testing.T) {
 	if res.ok() {
 		t.Fatal("neon must be rejected")
 	}
+	// Clichés match whole words and phrases, not parts of words.
+	for line, want := range map[string]bool{
+		"Embers glow along the floor":  true,
+		"In the dance of empty floors": true,
+		"The bed remembers my floor":   false,
+		"A romance of empty floors":    false,
+	} {
+		res = checkSection([]string{line}, sectionSpec{kind: "bridge", lines: 1}, map[string]bool{})
+		got := strings.Contains(strings.Join(res.hard, "\n"), "cliché")
+		if got != want {
+			t.Errorf("%q: cliché flagged %v, want %v (%q)", line, got, want, res.hard)
+		}
+	}
 }
 
 func TestCheckSectionEndWordDiscipline(t *testing.T) {
@@ -785,20 +798,29 @@ func TestSectionsRhymeInTheWritersOwnWordsFirst(t *testing.T) {
 
 // writeVerse drives writeSection for one four-line verse (lines 2 and 4
 // rhyme) against answers handed out in order, the last one repeating,
-// and reports the lines that shipped and how many calls it took.
+// with the rhyme retries at scribeRhymeRetries, and reports the lines
+// that shipped and how many calls it took.
 func writeVerse(t *testing.T, answers ...[]string) ([]string, int) {
 	t.Helper()
-	calls := 0
-	llm := &fakeLLM{chatWith: func(_, _ string, _ ChatOpts) (string, error) {
-		a := answers[min(calls, len(answers)-1)]
-		calls++
+	got, prompts := writeVerseLimited(t, nil, answers...)
+	return got, len(prompts)
+}
+
+// writeVerseLimited is writeVerse with the rhyme retries at *limit (nil
+// keeps scribeRhymeRetries); it reports every prompt the writer sent.
+func writeVerseLimited(t *testing.T, limit *int, answers ...[]string) ([]string, []string) {
+	t.Helper()
+	var prompts []string
+	llm := &fakeLLM{chatWith: func(_, prompt string, _ ChatOpts) (string, error) {
+		a := answers[min(len(prompts), len(answers)-1)]
+		prompts = append(prompts, prompt)
 		return strings.Join(a, "\n"), nil
 	}}
 	sec := scribeSection{Tag: "[Verse 1]", Kind: "verse", Lines: 4, CopyOf: -1}
 	spec := sectionSpec{kind: "verse", lines: 4, pairs: []rhymePair{{1, 3}}, fixed: map[int]string{}}
-	got := (&Scribe{}).writeSection(context.Background(), llm, LyricsRequest{Style: "rock"},
+	got := (&Scribe{rhymeRetries: limit}).writeSection(context.Background(), llm, LyricsRequest{Style: "rock"},
 		scribeBrief{Title: "Paper"}, "a walk", sec, spec, nil, nil, map[string]bool{})
-	return got, calls
+	return got, prompts
 }
 
 // verseEnding is a verse that keeps every rule; its pair rhymes only
@@ -807,29 +829,43 @@ func verseEnding(fourth string) []string {
 	return []string{"We walk beside the paper", "They ride behind the way", "You wait below the corner", "We stand around the " + fourth}
 }
 
-// A section that misses only its rhyme is sent back at most
-// scribeRhymeRetries times, and then the first such attempt is sung,
-// not the last rewrite.
+// A section that misses only its rhyme is sent back at most limit
+// times; when that stops it before its fourth try, the first such
+// attempt is sung even where a later one scored better.
 func TestARhymeMissSpendsOnlyTheRhymeRetries(t *testing.T) {
+	// The first attempt also starts a line on "n", a soft problem the
+	// rewrites fix, so on score alone a rewrite would win.
 	first := verseEnding("garden")
-	got, calls := writeVerse(t, first, verseEnding("window"), verseEnding("forest"), verseEnding("silence"))
-	if calls != 1+scribeRhymeRetries {
-		t.Errorf("%d calls for a section that only missed its rhyme, want %d", calls, 1+scribeRhymeRetries)
-	}
-	if strings.Join(got, "\n") != strings.Join(first, "\n") {
-		t.Errorf("shipped %q, want the first attempt %q", got, first)
+	first[0] = "Now walk beside the paper"
+	misses := [][]string{first, verseEnding("window"), verseEnding("forest"), verseEnding("silence")}
+	for limit := 0; limit < 3; limit++ {
+		got, prompts := writeVerseLimited(t, &limit, misses...)
+		if len(prompts) != 1+limit {
+			t.Errorf("limit %d: %d calls for a section that only missed its rhyme, want %d", limit, len(prompts), 1+limit)
+		}
+		if strings.Join(got, "\n") != strings.Join(first, "\n") {
+			t.Errorf("limit %d: shipped %q, want the first attempt %q", limit, got, first)
+		}
 	}
 	// A rewrite that rhymes is taken while retries remain.
-	if scribeRhymeRetries > 0 {
-		fixed := verseEnding("play")
-		if got, calls := writeVerse(t, first, fixed); calls != 2 || strings.Join(got, "\n") != strings.Join(fixed, "\n") {
-			t.Errorf("a rewrite that rhymes: %d calls, shipped %q", calls, got)
-		}
+	one := 1
+	fixed := verseEnding("play")
+	if got, prompts := writeVerseLimited(t, &one, first, fixed); len(prompts) != 2 || strings.Join(got, "\n") != strings.Join(fixed, "\n") {
+		t.Errorf("a rewrite that rhymes: %d calls, shipped %q", len(prompts), got)
+	}
+	// At scribeRhymeRetries the retries never run out before the four
+	// tries do, and the best-scoring attempt is sung, earliest on ties.
+	got, calls := writeVerse(t, misses...)
+	if calls != 4 {
+		t.Errorf("%d calls at scribeRhymeRetries, want 4", calls)
+	}
+	if want := verseEnding("window"); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("shipped %q at scribeRhymeRetries, want the best-scoring attempt %q", got, want)
 	}
 }
 
-// Misses of the other hard rules keep all four tries, and the first
-// attempt that kept them is what a later rhyme miss falls back to.
+// Misses of the other hard rules keep all four tries and do not spend
+// rhyme retries.
 func TestHardRuleMissesKeepTheirRetries(t *testing.T) {
 	short := []string{"We walk beside the paper", "They ride behind the way"}
 	ok := verseEnding("play")
@@ -839,12 +875,41 @@ func TestHardRuleMissesKeepTheirRetries(t *testing.T) {
 	if _, calls := writeVerse(t, short); calls != 4 {
 		t.Errorf("a section that never keeps the rules: %d calls, want 4", calls)
 	}
-	first := verseEnding("garden")
-	got, calls := writeVerse(t, short, first, verseEnding("window"), verseEnding("forest"))
-	if want := min(4, 2+scribeRhymeRetries); calls != want {
-		t.Errorf("a short answer then rhyme misses: %d calls, want %d", calls, want)
+	zero, one := 0, 1
+	if got, prompts := writeVerseLimited(t, &zero, short, short, short, ok); len(prompts) != 4 || strings.Join(got, "\n") != strings.Join(ok, "\n") {
+		t.Errorf("no rhyme retries, three short answers then a good one: %d calls, shipped %q", len(prompts), got)
 	}
-	if strings.Join(got, "\n") != strings.Join(first, "\n") {
-		t.Errorf("shipped %q, want the first attempt that kept the rules %q", got, first)
+	first := verseEnding("garden")
+	if got, prompts := writeVerseLimited(t, &zero, short, first, verseEnding("window")); len(prompts) != 2 || strings.Join(got, "\n") != strings.Join(first, "\n") {
+		t.Errorf("no rhyme retries, a short answer then a rhyme miss: %d calls, shipped %q", len(prompts), got)
+	}
+	// Two short answers spend no rhyme retry, so with one the third try
+	// is sent back and the fourth is the last; both miss the rhyme and
+	// tie, so the earlier ships.
+	if got, prompts := writeVerseLimited(t, &one, short, short, first, verseEnding("window")); len(prompts) != 4 || strings.Join(got, "\n") != strings.Join(first, "\n") {
+		t.Errorf("one rhyme retry, two short answers then rhyme misses: %d calls, shipped %q", len(prompts), got)
+	}
+}
+
+// Once the rhyme retries are spent, a rewrite sent back for another
+// rule no longer asks for the rhyme or offers rhyming words.
+func TestASpentRhymeLeavesTheRewritePrompt(t *testing.T) {
+	both := verseEnding("garden")
+	both[0] = "We walk beside the paper 2"
+	problemsOf := func(prompt string) string {
+		_, after, _ := strings.Cut(prompt, "PROBLEMS TO FIX:")
+		return after
+	}
+	zero := 0
+	_, prompts := writeVerseLimited(t, &zero, both, verseEnding("play"))
+	if len(prompts) != 2 {
+		t.Fatalf("%d calls, want 2", len(prompts))
+	}
+	if p := problemsOf(prompts[1]); !strings.Contains(p, "digits") || strings.Contains(p, "rhyme") {
+		t.Errorf("with no rhyme retries the rewrite asks for:\n%s", p)
+	}
+	_, prompts = writeVerseLimited(t, nil, both, verseEnding("play"))
+	if p := problemsOf(prompts[1]); !strings.Contains(p, "digits") || !strings.Contains(p, "must rhyme") {
+		t.Errorf("with rhyme retries left the rewrite asks for:\n%s", p)
 	}
 }

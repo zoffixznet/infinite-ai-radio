@@ -45,11 +45,11 @@ type checkResult struct {
 	// wrongShape marks a section with the wrong line count; it must
 	// never win best-attempt selection over a complete section.
 	wrongShape bool
-	// rhymeMisses counts the entries of hard that are misses of the
-	// rhyme scheme (a pair that does not rhyme, a pair on a spent sound,
-	// a free line that rhymes with a pair). The writer spends fewer
-	// rewrites on those than on the other hard rules.
-	rhymeMisses int
+	// rhyme marks, entry for entry, which violations in hard are misses
+	// of the rhyme scheme (a pair that does not rhyme, a pair on a spent
+	// sound, a free line that rhymes with a pair). The writer spends at
+	// most scribeRhymeRetries rewrites on those.
+	rhyme []bool
 }
 
 func (c checkResult) penalty() int {
@@ -63,12 +63,26 @@ func (c checkResult) ok() bool { return len(c.hard) == 0 }
 
 // rulesMet reports an attempt whose only hard violations, if any, are
 // rhyme-scheme misses.
-func (c checkResult) rulesMet() bool { return len(c.hard) == c.rhymeMisses }
+func (c checkResult) rulesMet() bool {
+	for _, r := range c.rhyme {
+		if !r {
+			return false
+		}
+	}
+	return true
+}
 
-// problems renders the violations as rewrite instructions.
-func (c checkResult) problems() string {
+// problems renders the violations as rewrite instructions. Without
+// rhyme, the rhyme-scheme misses (and the rhyming words they offer) are
+// left out, for a rewrite that may no longer chase a rhyme.
+func (c checkResult) problems(rhyme bool) string {
 	var b strings.Builder
-	for _, m := range append(append([]string{}, c.hard...), c.soft...) {
+	for i, m := range c.hard {
+		if rhyme || !c.rhyme[i] {
+			b.WriteString("- " + m + "\n")
+		}
+	}
+	for _, m := range c.soft {
 		b.WriteString("- " + m + "\n")
 	}
 	return b.String()
@@ -102,8 +116,12 @@ type sectionSpec struct {
 // words already spent elsewhere in the song.
 func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) checkResult {
 	var res checkResult
-	hard := func(f string, a ...any) { res.hard = append(res.hard, fmt.Sprintf(f, a...)) }
-	rhymeMiss := func(f string, a ...any) { hard(f, a...); res.rhymeMisses++ }
+	note := func(rhyme bool, f string, a ...any) {
+		res.hard = append(res.hard, fmt.Sprintf(f, a...))
+		res.rhyme = append(res.rhyme, rhyme)
+	}
+	hard := func(f string, a ...any) { note(false, f, a...) }
+	rhymeMiss := func(f string, a ...any) { note(true, f, a...) }
 	soft := func(f string, a ...any) { res.soft = append(res.soft, fmt.Sprintf(f, a...)) }
 
 	if len(lines) != spec.lines {
@@ -149,9 +167,10 @@ func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) ch
 		if longWords > 1 {
 			soft("line %d has several long words; keep most words to 1-2 syllables", ln)
 		}
-		lower := strings.ToLower(line)
+		// Clichés match whole words, so "remembers" is not "embers".
+		padded := " " + strings.Join(prosody.Words(line), " ") + " "
 		for _, c := range scribeCliches {
-			if strings.Contains(lower, c) {
+			if strings.Contains(padded, " "+c+" ") {
 				hard("line %d uses the cliché %q; replace it with something concrete from the song's setting", ln, c)
 			}
 		}

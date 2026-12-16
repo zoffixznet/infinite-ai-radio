@@ -256,11 +256,11 @@ built in:
   fails. Lines that should rhyme are first written in the writer's own
   words; a pair that misses is sent back with everyday words that rhyme
   with the line it keeps, and a near rhyme passes, so a line is not
-  bent around an odd word for the sake of a perfect one. A section
-  whose rhyme never lands is sung in the first version that kept every
-  other rule, not as the last rewrite left it. The dictionary machinery
-  is English-only; in any other sung language scribe writes in one
-  pass.
+  bent around an odd word for the sake of a perfect one. A section gets
+  four tries; when none of them keeps every rule, the try that came
+  closest is sung, the earliest when two tie. The dictionary
+  machinery is English-only; in any other sung language scribe writes
+  in one pass.
 - `smoothbrain` writes each song from one quick prompt: no plan, no
   revision. Faster and much simpler; pick it when you want words on a
   budget.

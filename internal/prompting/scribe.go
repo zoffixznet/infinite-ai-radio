@@ -32,6 +32,8 @@ type Scribe struct {
 	// the limit the thinking attempt is skipped for the rest of the
 	// run and planning goes straight to the answer.
 	thinkingDuds int
+	// rhymeRetries, when set, replaces scribeRhymeRetries (tests).
+	rhymeRetries *int
 }
 
 // Name implements LyricsGenerator.
@@ -719,20 +721,24 @@ func contentWordsOf(lines []string) []string {
 }
 
 // scribeRhymeRetries is how many times a section that keeps every
-// other rule is sent back for a rhyme that missed; once they are spent
-// the section's first attempt that kept the other rules is sung,
-// unrhymed pair and all, rather than the last rewrite. Misses of the
-// other hard rules keep all four tries.
+// other rule is sent back for a rhyme that missed. When they run out
+// before the section's four tries do, the rest are not spent and the
+// section's first attempt that kept every rule but the rhyme is sung,
+// even if a later try rhymed more of its pairs; a rewrite sent back for
+// another rule then no longer asks for the rhyme either. Misses of the
+// other hard rules keep all four tries. At 3 the retries never run out
+// early, so a section always gets its four tries and the best-scoring
+// attempt is sung.
 //
 // Rewrites that chase a rhyme are where a line's ending gets swapped
 // for a word that rhymes and means nothing there ("I shout until the
 // silence care"), so fewer of them looked like the cure. Measured with
 // qwen3:8b on ten nu-metal songs per setting, it was not: 3 retries
-// (every try) rhymed 35 of 45 required pairs at 27 s a song, 1 retry
-// 33 of 46 at 22 s, none 20 of 44 at 24 s, and 9, 8 and 9 of the ten
-// sheets carried a senseless ending either way - the model writes
-// those on its first try as readily as on a rewrite. Fewer retries
-// cost rhymes and bought no sense, so a section keeps every try.
+// rhymed 35 of 45 required pairs at 27 s a song, 1 retry 33 of 46 at
+// 22 s, none 20 of 44 at 24 s, and 9, 8 and 9 of the ten sheets carried
+// a senseless ending either way - the model writes those on its first
+// try as readily as on a rewrite. Fewer retries cost rhymes and bought
+// no sense, so a section keeps every try.
 const scribeRhymeRetries = 3
 
 // writeSection runs the write-validate-repair loop for one section and
@@ -768,16 +774,21 @@ func (s *Scribe) writeSection(ctx context.Context, llm LLM, req LyricsRequest, b
 	}
 	request := b.String()
 
+	limit := scribeRhymeRetries
+	if s.rhymeRetries != nil {
+		limit = *s.rhymeRetries
+	}
 	var bestLines, firstPass []string
 	bestPenalty := 1 << 30
-	rhymeRetries, passed := 0, false
+	rhymeRetries, cutShort := 0, false
 	prompt := request
 	// Four tries: write, repair with specific problems, roll fresh,
 	// repair once more; then the best-scoring attempt ships (an
 	// endless radio never stalls on a stubborn section). A section that
-	// keeps every rule but a rhyme is sent back at most
-	// scribeRhymeRetries times, and then the first such attempt ships.
-	for attempt := 0; attempt < 4; attempt++ {
+	// keeps every rule but a rhyme is sent back at most limit times; if
+	// that stops it before its fourth try, the first such attempt ships.
+	const tries = 4
+	for attempt := 0; attempt < tries; attempt++ {
 		// Thinking stays OFF for writing: num_predict counts thinking
 		// tokens too, and a reasoning phase eats the whole budget
 		// before a single lyric line comes out (measured: sections
@@ -806,27 +817,30 @@ func (s *Scribe) writeSection(ctx context.Context, llm LLM, req LyricsRequest, b
 			bestPenalty, bestLines = p, lines
 		}
 		if res.ok() {
-			passed = true
 			break
 		}
+		// While rhyme retries remain, a rewrite asks for the rhyme too.
+		chase := rhymeRetries < limit
 		if res.rulesMet() {
 			if firstPass == nil {
 				firstPass = lines
 			}
-			if rhymeRetries >= scribeRhymeRetries {
+			if !chase {
+				cutShort = attempt < tries-1
 				break
 			}
 			rhymeRetries++
 		}
 		prompt = request + "\nYOUR PREVIOUS ATTEMPT:\n" + strings.Join(lines, "\n") +
-			"\nPROBLEMS TO FIX:\n" + res.problems() +
+			"\nPROBLEMS TO FIX:\n" + res.problems(chase) +
 			"Rewrite the whole section, fixing every problem and keeping what worked."
 	}
-	if !passed && firstPass != nil {
-		// No attempt kept every rule. The first one that missed only a
-		// rhyme ships: its lines are as the writer meant them, where a
-		// rewrite chasing the rhyme tends to swap a line's last word for
-		// one that rhymes and means nothing there.
+	if cutShort {
+		// The rhyme retries ran out with tries to spare. The first
+		// attempt that missed only a rhyme ships: its lines are as the
+		// writer meant them, where a rewrite chasing the rhyme tends to
+		// swap a line's last word for one that rhymes and means nothing
+		// there.
 		bestLines = firstPass
 	}
 	if len(bestLines) == 0 && len(spec.fixed) > 0 {
