@@ -6,6 +6,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- When `scribe` cannot get a section's lines to rhyme in its four
+  tries, the section is sung in the first version that kept every
+  other rule instead of as the last rewrite left it. A rewrite that chases a rhyme tends to swap a
+  line's last word for one that rhymes and means nothing there, and a
+  section that rhymes on none of its tries gains nothing from the
+  swap. A section that keeps missing one of the other rules - its
+  length, syllables, hook or end words - still sings its best attempt.
+
 ## [2.2.0] - 2026-12-15
 
 ### Added
