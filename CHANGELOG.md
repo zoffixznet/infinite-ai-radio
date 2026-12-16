@@ -6,6 +6,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-16
+
 ### Fixed
 
 - `scribe` no longer turns a line away as a cliché because one of its
@@ -858,7 +860,8 @@ First public release. Everything below is what you get on day one.
 - Published as a static Linux binary for amd64 and arm64, with every
   asset embedded.
 
-[Unreleased]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.2.1...HEAD
+[2.2.1]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.10...v2.2.0
 [2.1.10]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.9...v2.1.10
 [2.1.9]: https://github.com/zoffixznet/infinite-ai-radio/compare/v2.1.8...v2.1.9
