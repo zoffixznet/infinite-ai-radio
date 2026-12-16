@@ -45,6 +45,11 @@ type checkResult struct {
 	// wrongShape marks a section with the wrong line count; it must
 	// never win best-attempt selection over a complete section.
 	wrongShape bool
+	// rhymeMisses counts the entries of hard that are misses of the
+	// rhyme scheme (a pair that does not rhyme, a pair on a spent sound,
+	// a free line that rhymes with a pair). The writer spends fewer
+	// rewrites on those than on the other hard rules.
+	rhymeMisses int
 }
 
 func (c checkResult) penalty() int {
@@ -55,6 +60,10 @@ func (c checkResult) penalty() int {
 	return p
 }
 func (c checkResult) ok() bool { return len(c.hard) == 0 }
+
+// rulesMet reports an attempt whose only hard violations, if any, are
+// rhyme-scheme misses.
+func (c checkResult) rulesMet() bool { return len(c.hard) == c.rhymeMisses }
 
 // problems renders the violations as rewrite instructions.
 func (c checkResult) problems() string {
@@ -94,6 +103,7 @@ type sectionSpec struct {
 func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) checkResult {
 	var res checkResult
 	hard := func(f string, a ...any) { res.hard = append(res.hard, fmt.Sprintf(f, a...)) }
+	rhymeMiss := func(f string, a ...any) { hard(f, a...); res.rhymeMisses++ }
 	soft := func(f string, a ...any) { res.soft = append(res.soft, fmt.Sprintf(f, a...)) }
 
 	if len(lines) != spec.lines {
@@ -224,12 +234,12 @@ func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) ch
 				continue
 			}
 			if spent, taken := spec.usedSounds[prosody.Nucleus(a)]; taken {
-				hard("lines %d and %d rhyme on the sound an earlier section already rhymed on (%s); rhyme them on a different sound",
+				rhymeMiss("lines %d and %d rhyme on the sound an earlier section already rhymed on (%s); rhyme them on a different sound",
 					p[0]+1, p[1]+1, spent)
 			}
 			continue
 		}
-		hard("%s", rhymeProblem(p, ends, spec, usedEnds))
+		rhymeMiss("%s", rhymeProblem(p, ends, spec, usedEnds))
 	}
 	for i, e := range ends {
 		if inPair[i] || e == "" {
@@ -237,7 +247,7 @@ func checkSection(lines []string, spec sectionSpec, usedEnds map[string]bool) ch
 		}
 		for _, p := range spec.pairs {
 			if pe := ends[p[0]]; pe != "" && prosody.PerfectRhyme(e, pe) {
-				hard("line %d must not rhyme with lines %d and %d; end it on a different sound", i+1, p[0]+1, p[1]+1)
+				rhymeMiss("line %d must not rhyme with lines %d and %d; end it on a different sound", i+1, p[0]+1, p[1]+1)
 				break
 			}
 		}

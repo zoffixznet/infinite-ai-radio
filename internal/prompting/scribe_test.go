@@ -782,3 +782,69 @@ func TestSectionsRhymeInTheWritersOwnWordsFirst(t *testing.T) {
 		t.Fatalf("%d chorus and %d verse requests", chorus, verses)
 	}
 }
+
+// writeVerse drives writeSection for one four-line verse (lines 2 and 4
+// rhyme) against answers handed out in order, the last one repeating,
+// and reports the lines that shipped and how many calls it took.
+func writeVerse(t *testing.T, answers ...[]string) ([]string, int) {
+	t.Helper()
+	calls := 0
+	llm := &fakeLLM{chatWith: func(_, _ string, _ ChatOpts) (string, error) {
+		a := answers[min(calls, len(answers)-1)]
+		calls++
+		return strings.Join(a, "\n"), nil
+	}}
+	sec := scribeSection{Tag: "[Verse 1]", Kind: "verse", Lines: 4, CopyOf: -1}
+	spec := sectionSpec{kind: "verse", lines: 4, pairs: []rhymePair{{1, 3}}, fixed: map[int]string{}}
+	got := (&Scribe{}).writeSection(context.Background(), llm, LyricsRequest{Style: "rock"},
+		scribeBrief{Title: "Paper"}, "a walk", sec, spec, nil, nil, map[string]bool{})
+	return got, calls
+}
+
+// verseEnding is a verse that keeps every rule; its pair rhymes only
+// when fourth rhymes with "way".
+func verseEnding(fourth string) []string {
+	return []string{"We walk beside the paper", "They ride behind the way", "You wait below the corner", "We stand around the " + fourth}
+}
+
+// A section that misses only its rhyme is sent back at most
+// scribeRhymeRetries times, and then the first such attempt is sung,
+// not the last rewrite.
+func TestARhymeMissSpendsOnlyTheRhymeRetries(t *testing.T) {
+	first := verseEnding("garden")
+	got, calls := writeVerse(t, first, verseEnding("window"), verseEnding("forest"), verseEnding("silence"))
+	if calls != 1+scribeRhymeRetries {
+		t.Errorf("%d calls for a section that only missed its rhyme, want %d", calls, 1+scribeRhymeRetries)
+	}
+	if strings.Join(got, "\n") != strings.Join(first, "\n") {
+		t.Errorf("shipped %q, want the first attempt %q", got, first)
+	}
+	// A rewrite that rhymes is taken while retries remain.
+	if scribeRhymeRetries > 0 {
+		fixed := verseEnding("play")
+		if got, calls := writeVerse(t, first, fixed); calls != 2 || strings.Join(got, "\n") != strings.Join(fixed, "\n") {
+			t.Errorf("a rewrite that rhymes: %d calls, shipped %q", calls, got)
+		}
+	}
+}
+
+// Misses of the other hard rules keep all four tries, and the first
+// attempt that kept them is what a later rhyme miss falls back to.
+func TestHardRuleMissesKeepTheirRetries(t *testing.T) {
+	short := []string{"We walk beside the paper", "They ride behind the way"}
+	ok := verseEnding("play")
+	if got, calls := writeVerse(t, short, short, short, ok); calls != 4 || strings.Join(got, "\n") != strings.Join(ok, "\n") {
+		t.Errorf("three short answers then a good one: %d calls, shipped %q", calls, got)
+	}
+	if _, calls := writeVerse(t, short); calls != 4 {
+		t.Errorf("a section that never keeps the rules: %d calls, want 4", calls)
+	}
+	first := verseEnding("garden")
+	got, calls := writeVerse(t, short, first, verseEnding("window"), verseEnding("forest"))
+	if want := min(4, 2+scribeRhymeRetries); calls != want {
+		t.Errorf("a short answer then rhyme misses: %d calls, want %d", calls, want)
+	}
+	if strings.Join(got, "\n") != strings.Join(first, "\n") {
+		t.Errorf("shipped %q, want the first attempt that kept the rules %q", got, first)
+	}
+}
