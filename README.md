@@ -1219,7 +1219,8 @@ sizes.
 Inside the data directory:
 
 - `engine/` - the music engine checkout, its Python environment and model
-  checkpoints
+  checkpoints, about 20 GB. The engine renders each song to a file under
+  `engine/.cache/`, which is removed once the song is in the store
 - `sessions/` - one JSON file per saved session, plus `deleted-presets`
   (the list of presets hidden with `iar sessions delete`)
 - `buffer/` - the song store: `plans/` (small JSON song plans),

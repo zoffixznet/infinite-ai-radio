@@ -276,6 +276,7 @@ func (r *Remote) setState(st state.EngineState, adopted bool) {
 	defer r.mu.Unlock()
 	r.st = st
 	r.client = NewClient(baseURL(st.Port))
+	r.client.AudioDir = engineAudioDir(st.EngineDir)
 	r.adopted = adopted
 	if r.phase == "unavailable" {
 		r.phase = "starting engine"

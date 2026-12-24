@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ type fakeServer struct {
 	wavBytes []byte
 	prompt   string
 	lyrics   string
+	file     string // the finished song's path; a placeholder when empty
 }
 
 func wrap(data any) map[string]any {
@@ -55,8 +57,12 @@ func (f *fakeServer) handler() http.Handler {
 			status = 2
 		} else if f.polls > f.pending {
 			status = 1
+			file := f.file
+			if file == "" {
+				file = "/tmp/out.wav"
+			}
 			inner, _ := json.Marshal([]map[string]any{{
-				"file":       "/v1/audio?path=%2Ftmp%2Fout.wav",
+				"file":       "/v1/audio?path=" + url.QueryEscape(file),
 				"status":     1,
 				"prompt":     f.prompt,
 				"lyrics":     f.lyrics,

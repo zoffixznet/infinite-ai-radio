@@ -6,6 +6,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The music engine's own copies of songs no longer pile up on disk. The
+  engine writes every song it renders to an uncompressed file of about
+  30 MB, and nothing ever removed them, so a radio in daily use
+  gathered hundreds of gigabytes under `engine/.cache/` in the data
+  directory. Each file is now removed as soon as the radio has the
+  song, and anything left from before is cleared the next time the
+  engine starts. The songs in the store and your saved songs are
+  separate files and are not affected.
+
 ## [2.2.1] - 2026-12-16
 
 ### Fixed

@@ -209,6 +209,14 @@ func RunDaemon(ctx context.Context, cfg DaemonConfig, log *slog.Logger) error {
 		return StrayDaemons(os.Getpid(), os.Getenv(config.EnvDataDir))
 	})
 
+	// Songs a previous run rendered and nobody collected - a player
+	// that quit mid-render, or an install from before songs were
+	// removed as they were fetched. The predecessor is gone and this
+	// daemon's engine has not started, so nothing is using them.
+	if n, size := sweepEngineAudio(engineAudioDir(cfg.Sidecar.EngineDir)); n > 0 {
+		log.Info("leftover engine audio removed", "event", "engine_audio_swept", "files", n, "bytes", size)
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	client := NewClient(fmt.Sprintf("http://127.0.0.1:%d", port))

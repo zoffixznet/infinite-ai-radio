@@ -24,6 +24,10 @@ type Client struct {
 	http    *http.Client
 	// PollInterval is how often task status is polled.
 	PollInterval time.Duration
+	// AudioDir is where the engine writes its finished songs, when it
+	// runs on this machine: each one is removed from there once it has
+	// been fetched and decoded. Empty leaves the files alone.
+	AudioDir string
 }
 
 // NewClient returns a client for the API server at baseURL
@@ -226,6 +230,7 @@ func (c *Client) Generate(ctx context.Context, req GenerateRequest) (*Result, er
 	if err != nil {
 		return nil, err
 	}
+	dropEngineAudio(c.AudioDir, res.File)
 	return &Result{
 		Samples: samples,
 		Prompt:  res.Prompt,
